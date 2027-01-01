@@ -24,6 +24,10 @@ _TRANSIENT_NETWORK_ERRORS = (
     RequestTimeoutError,       # notion_client 自己包的 timeout
 )
 
+# 其中只有這些能確定請求還沒送達。其他的（讀取逾時、斷線）Notion 可能已經存下來、
+# 只是回覆遺失：重送「新增」類的寫入會多一份。
+_REQUEST_NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
 _RETRYABLE_STATUSES = {
     404: "資料來源暫時無法解析",
     409: "衝突",
@@ -44,14 +48,20 @@ def retry_with_backoff(
     rate_limiter: NotionRateLimiter,
     max_retries: int = 3,
     base_delay: float = 1.0,
+    idempotent: bool = True,
 ) -> T:
-    """Run `fn` respecting the rate limiter, retrying 409/429/網路中斷 with backoff."""
+    """Run `fn` respecting the rate limiter, retrying 409/429/網路中斷 with backoff.
+
+    `idempotent=False` 給「新增」類的寫入（append、建頁）：回覆遺失時不重送，直接拋出。"""
     delay = base_delay
     for attempt in range(max_retries):
         try:
             rate_limiter.wait()
             return fn()
         except _TRANSIENT_NETWORK_ERRORS as e:
+            if not idempotent and not isinstance(e, _REQUEST_NOT_SENT_ERRORS):
+                logger.error(f"寫入的回覆遺失，不重送以免重複（{type(e).__name__}: {e}）")
+                raise
             if attempt < max_retries - 1:
                 logger.warning(
                     f"網路暫時性錯誤（{type(e).__name__}: {e}），"

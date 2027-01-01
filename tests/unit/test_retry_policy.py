@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import httpx
-from notion_client.errors import APIResponseError
+from notion_client.errors import APIResponseError, RequestTimeoutError
 
 from src.infrastructure.notion.retry_policy import retry_with_backoff
 
@@ -203,6 +203,43 @@ class NonTransientErrorTest(unittest.TestCase):
         with self.assertRaises(httpx.LocalProtocolError):
             retry_with_backoff(fn, self.limiter)
         self.assertEqual(len(calls), 1)
+
+
+class TestNonIdempotentCalls(unittest.TestCase):
+    """新增類的寫入：Notion 可能已經存下來、只是回覆遺失，重送會多一份。"""
+
+    def _run(self, *errors):
+        calls = []
+
+        def fn():
+            calls.append(1)
+            if len(calls) <= len(errors):
+                raise errors[len(calls) - 1]
+            return "ok"
+
+        with patch("src.infrastructure.notion.retry_policy.time.sleep"):
+            try:
+                result = retry_with_backoff(fn, _NoWaitLimiter(), idempotent=False)
+            except Exception as e:  # noqa: BLE001 — 測試要看是哪一個錯誤
+                result = e
+        return result, len(calls)
+
+    def test_lost_reply_is_not_resent(self):
+        for error in (httpx.ReadTimeout("t"), httpx.ReadError("r"),
+                      httpx.RemoteProtocolError("d"), RequestTimeoutError()):
+            result, calls = self._run(error)
+            self.assertIs(result, error)
+            self.assertEqual(calls, 1)
+
+    def test_request_that_never_left_is_resent(self):
+        for error in (httpx.ConnectError("dns"), httpx.ConnectTimeout("c"),
+                      httpx.PoolTimeout("p")):
+            self.assertEqual(self._run(error), ("ok", 2))
+
+    def test_rejected_request_is_resent(self):
+        """限流與衝突是 Notion 明確拒絕，沒有存下任何東西。"""
+        for error in (_api_error(429, _RATE_LIMITED), _api_error(409, _CONFLICT)):
+            self.assertEqual(self._run(error), ("ok", 2))
 
 
 if __name__ == "__main__":
