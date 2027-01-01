@@ -67,6 +67,14 @@ class TestListBookCards(unittest.TestCase):
             client.queries[0]["filter"], {"property": "來源", "relation": {"contains": "rl-1"}})
         self.assertEqual(client.queries[0]["database_id"], "cards-db")
 
+    def test_discarded_cards_are_left_out(self):
+        """🗑️淘汰 的卡不參與書籍種類的投票，也不當重審時的同書脈絡。"""
+        gone = _card("gone", "不要的卡", ["💰理財投資"], "")
+        gone["properties"]["加工狀態"] = {"type": "select", "select": {"name": "🗑️淘汰"}}
+        client = _FakeClient({None: {
+            "results": [gone, _card("kept", "卡二", [], "")], "has_more": False}})
+        self.assertEqual([c.page_id for c in _repo(client).list_book_cards("rl-1")], ["kept"])
+
     def test_query_failure_returns_empty(self):
         client = _FakeClient(error=RuntimeError("boom"))
         with self.assertLogs(
@@ -78,6 +86,13 @@ class TestListBookCards(unittest.TestCase):
 class TestExistingSourceIds(unittest.TestCase):
     """_existing_source_ids shares _cards_linked_to's pagination with
     list_book_cards — this covers that shared loop from the other caller."""
+
+    def test_discarded_cards_still_count_for_dedup(self):
+        """淘汰的卡必須留在查重名單裡，否則下次同步會把同一張卡再產出來。"""
+        gone = _source_page("gone", "BM-gone")
+        gone["properties"]["加工狀態"] = {"type": "select", "select": {"name": "🗑️淘汰"}}
+        client = _FakeClient({None: {"results": [gone], "has_more": False}})
+        self.assertEqual(_repo(client)._existing_source_ids("rl-1"), ({"BM-gone"}, 1))
 
     def test_paginates_and_collects_ids(self):
         client = _FakeClient({

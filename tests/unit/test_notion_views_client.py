@@ -75,6 +75,14 @@ class TestCardBoardBody(unittest.TestCase):
             },
         })
 
+    def test_discarded_cards_are_filtered_out_when_the_column_exists(self):
+        body = card_board_body("ds-1", "page-1", {"database_id": "linked"}, ROLE_ID, ORDER_ID,
+                               hide_discarded=True)
+        self.assertEqual(body["filter"], {"and": [
+            {"property": "來源", "relation": {"contains": "page-1"}},
+            {"property": "加工狀態", "select": {"does_not_equal": "🗑️淘汰"}},
+        ]})
+
     def test_placement_is_merged_in_as_given(self):
         placement = {"create_database": {
             "parent": {"type": "page_id", "page_id": "page-1"},
@@ -115,6 +123,15 @@ class TestNotionViewsClient(unittest.TestCase):
         self.assertEqual(body, _board_body({"create_database": {
             "parent": {"type": "page_id", "page_id": "page-1"},
             "position": {"type": "after_block", "block_id": "h-notes"}}}))
+
+    def test_board_hides_discarded_cards_only_if_the_column_exists(self):
+        """篩選不存在的欄位會 400，看板就建不出來。"""
+        base = {"角色": {"id": ROLE_ID}, "閱讀順序": {"id": ORDER_ID}}
+        for properties, expected in (({**base, "加工狀態": {"id": "x"}}, True), (base, False)):
+            fake = _FakeClient(properties=properties)
+            _client(fake).create_card_board("p1", "cards-db", "p1", "h1")
+            body = [b for m, p, b in fake.requests if (m, p) == ("POST", "views")][0]
+            self.assertEqual("淘汰" in str(body["filter"]), expected)
 
     def test_data_source_id_cached(self):
         fake = _FakeClient()

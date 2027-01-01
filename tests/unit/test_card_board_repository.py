@@ -156,6 +156,15 @@ class TestListBoardCards(unittest.TestCase):
         self.assertEqual(bare.related_ids, ())
         self.assertTrue(bare.related_complete)
 
+    def test_discarded_cards_are_left_out(self):
+        """🗑️淘汰 的卡不給模型看、不填角色；狀態空白的卡照常處理。"""
+        gone, kept, blank = _full_page("gone"), _full_page("kept"), _full_page("blank")
+        gone["properties"]["加工狀態"] = {"type": "select", "select": {"name": "🗑️淘汰"}}
+        kept["properties"]["加工狀態"] = {"type": "select", "select": {"name": "🌱未加工"}}
+        blank["properties"]["加工狀態"] = {"type": "select", "select": None}
+        cards = _repo(_Fake(pages=[gone, kept, blank])).list_board_cards()
+        self.assertEqual([c.page_id for c in cards], ["kept", "blank"])
+
     def test_null_select_and_number_are_blank(self):
         page = _bare_page()
         page["properties"]["角色"] = {"type": "select", "select": None}

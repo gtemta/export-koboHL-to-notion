@@ -214,12 +214,16 @@ class ZettelkastenCardRepository:
         return self._wants(prop_name)
 
     def list_book_cards(self, books_page_id: str) -> List[BookCard]:
-        """Cards whose 來源 relation points at a Books-DB page (properties only).
+        """Cards whose 來源 relation points at a Books-DB page (properties only),
+        minus the ones the user marked 🗑️淘汰.
 
-        Read-only; used by Reading List page completion to derive 書籍種類.
+        Read-only; used by Reading List page completion to derive 書籍種類 and by
+        card revision for the same-book context. Dedup must not use this: it has
+        to keep seeing discarded cards (see `_existing_source_ids`).
         """
         try:
-            return [self._to_book_card(p) for p in self._cards_linked_to(books_page_id)]
+            return [self._to_book_card(p) for p in self._cards_linked_to(books_page_id)
+                    if not self._is_discarded(p)]
         except Exception as e:
             logger.warning(f"讀取書頁 {books_page_id} 的卡片失敗: {e}")
             return []
@@ -304,13 +308,14 @@ class ZettelkastenCardRepository:
         return list(missing)
 
     def list_board_cards(self) -> List[BoardCard]:
-        """Every titled card with its board fields (properties only).
+        """Every titled card with its board fields (properties only), minus the
+        ones the user marked 🗑️淘汰.
 
         Columns the DB lacks read as blank. API failures propagate on purpose:
         the caller must not mistake a failed read for "no cards".
         """
         pages = self._query_all({"property": "標題", "title": {"is_not_empty": True}})
-        return [self._to_board_card(page) for page in pages]
+        return [self._to_board_card(page) for page in pages if not self._is_discarded(page)]
 
     def card_text(self, page_id: str) -> str:
         """Top-level paragraph text of a card page, space-joined. One page of
@@ -461,6 +466,11 @@ class ZettelkastenCardRepository:
             related_ids=tuple(r.get("id", "") for r in related.get("relation") or []),
             related_complete=not related.get("has_more"),
         )
+
+    @staticmethod
+    def _is_discarded(page: dict) -> bool:
+        stage = ((page or {}).get("properties") or {}).get(_STAGE_PROPERTY) or {}
+        return (stage.get("select") or {}).get("name") == _STAGE_DISCARDED
 
     @staticmethod
     def _plain_title(page: dict) -> str:
