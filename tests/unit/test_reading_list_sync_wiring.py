@@ -6,6 +6,7 @@ from unittest import mock
 from src.application.use_cases.sync_books_use_case import SyncBooksUseCase
 from src.config.settings import Settings
 from src.domain.entities.book import Book
+from src.domain.entities.highlight_page import HighlightPage
 from src.domain.services.chapter_extractor import ChapterExtractor
 
 
@@ -50,18 +51,18 @@ class _FakeBookRepo:
 
 
 class _FakeNotionRepo:
-    """已匯出的書：走更新元數據分支；劃線頁 id = kobo-<書名>。"""
+    """劃線已是最新的書：只更新元數據；劃線頁 id = kobo-<書名>。"""
 
-    def check_book_exists(self, title, is_exported=True):
-        return {"is_target_valid": is_exported, "pageId": f"kobo-{title}"}
+    def prepare_highlight_sync(self):
+        pass
+
+    def find_highlight_page(self, title):
+        return HighlightPage(f"kobo-{title}", True, 0)
 
     def update_book_metadata(self, page_id, book):
         pass
 
     def add_book_cover(self, page_id, book):
-        pass
-
-    def replace_book_highlights(self, page_id, highlights):
         pass
 
 

@@ -39,7 +39,7 @@ class GenerateBookCardsUseCase:
                 if pending:
                     path, cards = pending
                     uploaded = self._card_repo.upload_cards(
-                        cards, book.title, source_page_id, book.percent_read
+                        cards, book.title, source_page_id, book.is_finished
                     )
                     self._store.mark_uploaded(path)
                     return uploaded
@@ -63,7 +63,7 @@ class GenerateBookCardsUseCase:
                 return 0
 
             uploaded = self._card_repo.upload_cards(
-                cards, book.title, source_page_id, book.percent_read
+                cards, book.title, source_page_id, book.is_finished
             )
             if self._store is not None:
                 self._store.mark_uploaded(path)

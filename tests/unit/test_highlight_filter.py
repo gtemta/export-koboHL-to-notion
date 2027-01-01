@@ -19,7 +19,7 @@ def _create_db(path):
         "Publisher TEXT, ___PercentRead INTEGER, LastTimeFinishedReading TEXT, "
         "ISBN TEXT, ChapterIDBookmarked TEXT, CurrentChapterEstimate REAL, "
         "CurrentChapterProgress REAL, ContentType INTEGER, BookID TEXT, "
-        "VolumeIndex INTEGER, Depth INTEGER, ImageId TEXT)"
+        "VolumeIndex INTEGER, Depth INTEGER, ImageId TEXT, ReadStatus INTEGER)"
     )
     conn.execute(
         "CREATE TABLE Bookmark ("

@@ -5,6 +5,7 @@ __pycache__/
 *.pyc
 summaries/
 cards_output/
+infographics_out/
 logs/
 *.log
 .claude/
@@ -13,3 +14,4 @@ logs/
 venv/
 /nul
 /1.ini
+.superpowers/

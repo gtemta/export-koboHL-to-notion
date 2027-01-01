@@ -2,7 +2,7 @@
 import logging
 import sqlite3
 from contextlib import contextmanager
-from typing import List
+from typing import List, Set
 
 from ...domain.entities.book import Book
 from ...domain.entities.highlight import Highlight
@@ -27,12 +27,18 @@ _BOOK_QUERY = (
     "SELECT DISTINCT content.ContentId, content.Title, content.Subtitle, "
     "content.Attribution, content.DateLastRead, content.TimeSpentReading, "
     "content.Description, content.Publisher, content.___PercentRead, "
-    "content.LastTimeFinishedReading, content.ISBN, content.ImageId "
+    "content.LastTimeFinishedReading, content.ISBN, content.ImageId, "
+    "content.ReadStatus "
     "FROM Bookmark "
     "INNER JOIN content ON Bookmark.VolumeID = content.ContentID "
     f"WHERE {_BOOKMARK_FILTER} "
     "ORDER BY content.Title"
 )
+
+# Kobo 沒有公開 EventType 的意義；5 是推測的「讀完」：2027-01-02 實測 32 本有讀完日期的書，
+# 29 本的這個事件在同一天。它補到只有事件、沒有讀完日期的書（《流浪者之歌》《Rewire》）。
+_FINISHED_EVENT_TYPE = 5
+_FINISHED_EVENT_QUERY = "SELECT DISTINCT ContentID FROM Event WHERE EventType = ?"
 
 # 書庫裡所有的書（不只有劃線的）：補 Reading List 封面時，手動建立的頁多半是沒劃線的書。
 _LIBRARY_QUERY = (
@@ -82,10 +88,11 @@ class KoboSqliteRepository(BookRepository):
         books: List[Book] = []
         try:
             with self._connect() as conn:
+                finished_ids = self._ids_with_finished_event(conn)
                 for row in conn.execute(_BOOK_QUERY).fetchall():
                     (cid, title, subtitle, author, date_last_read,
                      time_spent, description, publisher, percent_read,
-                     last_finished, isbn, image_id) = row
+                     last_finished, isbn, image_id, read_status) = row
                     books.append(Book(
                         id=cid,
                         title=title or '',
@@ -99,12 +106,24 @@ class KoboSqliteRepository(BookRepository):
                         time_spent_reading=time_spent,
                         last_time_finished_reading=last_finished,
                         image_id=image_id,
+                        read_status=read_status,
+                        has_finished_event=cid in finished_ids,
                     ))
         except sqlite3.Error as e:
             logger.error(f"讀取書籍列表失敗: {e}", exc_info=True)
             raise
         logger.info(f"從 Kobo 資料庫讀出 {len(books)} 本書")
         return books
+
+    @staticmethod
+    def _ids_with_finished_event(conn: sqlite3.Connection) -> Set[str]:
+        """舊韌體可能沒有 Event 表；少了這個訊號仍可用狀態與讀完日期判斷，不該讓整批失敗。"""
+        try:
+            rows = conn.execute(_FINISHED_EVENT_QUERY, (_FINISHED_EVENT_TYPE,)).fetchall()
+        except sqlite3.OperationalError as e:
+            logger.warning(f"讀不到 Kobo 的讀完事件，只用狀態與讀完日期判斷: {e}")
+            return set()
+        return {row[0] for row in rows}
 
     def get_library_books(self) -> List[Book]:
         """Every book row on the device with a title — id/title/author/ISBN/ImageId only.

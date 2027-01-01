@@ -44,11 +44,12 @@ class Settings:
     zettelkasten_min_highlights: int = 10
     zettelkasten_max_cards: int = 16
     zettelkasten_cards_output_dir: str = "cards_output"
+    infographics_output_dir: str = "infographics_out"
     zettelkasten_tag_categories: List[str] = field(
         default_factory=lambda: list(DEFAULT_TAG_CATEGORIES)
     )
     # RESYNC_HIGHLIGHTS：空=停用；"all"=全部；否則為書名子字串清單。
-    # 符合的已匯出書籍會刪除同步產生的 block 後重建劃線內容。
+    # 符合的書以 Kobo 為準重建劃線頁，劃線數沒變也重建。
     resync_highlights: List[str] = field(default_factory=list)
     # READING_LIST_PAGES：空=停用；"all"=全部；否則為書名子字串清單（語法同 RESYNC_HIGHLIGHTS）。
     # 命中的書會在同步後補完「同步自動建立」的 Reading List 書頁。
@@ -83,6 +84,7 @@ class Settings:
             zettelkasten_min_highlights=int(os.getenv("ZETTELKASTEN_MIN_HIGHLIGHTS", "10")),
             zettelkasten_max_cards=int(os.getenv("ZETTELKASTEN_MAX_CARDS", "16")),
             zettelkasten_cards_output_dir=os.getenv("ZETTELKASTEN_CARDS_OUTPUT_DIR", "cards_output"),
+            infographics_output_dir=os.getenv("INFOGRAPHICS_OUTPUT_DIR", "infographics_out"),
             zettelkasten_tag_categories=cls._parse_tag_categories(
                 os.getenv("ZETTELKASTEN_TAG_CATEGORIES")
             ),

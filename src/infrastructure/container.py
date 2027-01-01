@@ -66,7 +66,7 @@ def build_use_case(settings: Settings) -> SyncBooksUseCase:
     if settings.resync_highlights:
         logger.warning(
             f"RESYNC_HIGHLIGHTS 啟用：{settings.resync_highlights} — "
-            "符合的已匯出書籍會重建劃線內容"
+            "符合的書會重建劃線內容（有使用者內容或書庫較舊時跳過）"
         )
     page_use_case = _build_page_use_case(settings, reading_list, cover_uploader, books_limiter)
     return SyncBooksUseCase(
@@ -141,7 +141,7 @@ def _build_page_use_case(
         views = NotionViewsClient(token=settings.notion_token, rate_limiter=limiter)
     else:
         logger.warning(
-            "NOTION_ZETTELKASTEN_DATABASE_ID 未設定：書頁不建卡片 gallery、不推算書籍種類")
+            "NOTION_ZETTELKASTEN_DATABASE_ID 未設定：書頁不建卡片看板、不推算書籍種類")
     page_reading_list = reading_list
     page_cover_uploader = cover_uploader
     if settings.dry_run:
@@ -156,6 +156,7 @@ def _build_page_use_case(
         cover_uploader=page_cover_uploader,
         cards_database_id=settings.notion_zettelkasten_database_id,
         type_mapping=dict(DEFAULT_BOOK_TYPE_MAPPING),
+        dry_run=settings.dry_run,
     )
 
 

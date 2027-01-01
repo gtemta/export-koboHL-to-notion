@@ -32,8 +32,6 @@ _KOBO_RELATION_PROPERTY = "Kobo EReader"
 _BOOKS_STATUS_PROPERTY = "Status"
 _BOOK_STATUS_DONE = "🔖閱讀完畢"
 _BOOK_STATUS_READING = "📖 閱讀中"
-# Kobo ___PercentRead is 0-100; at/above this the book counts as finished.
-_BOOK_DONE_PERCENT = 99
 
 # Reading List 書頁補完
 BOOK_TYPE_PROPERTY = "Type 書籍種類"
@@ -89,10 +87,10 @@ class ReadingListRepository:
         self,
         book_title: str,
         source_page_id: Optional[str] = None,
-        percent_read: Optional[float] = None,
+        finished: bool = False,
     ) -> Optional[str]:
         """Books-DB page id for a book, auto-creating the page when unlisted."""
-        return self._find_book_page(book_title, source_page_id, percent_read)
+        return self._find_book_page(book_title, source_page_id, finished)
 
     # ----- Reading List 書頁補完：讀寫書頁本身 -----
 
@@ -340,7 +338,7 @@ class ReadingListRepository:
         self,
         book_title: str,
         source_page_id: Optional[str] = None,
-        percent_read: Optional[float] = None,
+        finished: bool = False,
     ) -> Optional[str]:
         """E4: resolve the Books-DB page for a card's 來源 relation.
 
@@ -365,7 +363,7 @@ class ReadingListRepository:
                 self._backfill_kobo_relation(page, source_page_id)
             return page.get("id")
 
-        return self._create_book_page(book_title, source_page_id, percent_read)
+        return self._create_book_page(book_title, source_page_id, finished)
 
     def _reverse_lookup_book(self, source_page_id: str) -> Optional[str]:
         page = self._reverse_lookup_page(source_page_id)
@@ -436,13 +434,13 @@ class ReadingListRepository:
         self,
         book_title: str,
         source_page_id: Optional[str],
-        percent_read: Optional[float],
+        finished: bool = False,
     ) -> Optional[str]:
         """Auto-create the Personal Reading List page for an unlisted book.
 
         Name = full book title (list entries keep their subtitles), Kobo
-        EReader relation → the highlights page, Status derived from reading
-        progress. Properties missing from the Books DB schema are skipped.
+        EReader relation → the highlights page, Status from whether the book was
+        ever finished. Properties missing from the Books DB schema are skipped.
         """
         if not self._books_database_id:
             return None
@@ -456,7 +454,7 @@ class ReadingListRepository:
             props[_KOBO_RELATION_PROPERTY] = {"relation": [{"id": source_page_id}]}
         if self._books_wants(_BOOKS_STATUS_PROPERTY):
             props[_BOOKS_STATUS_PROPERTY] = {
-                "select": {"name": self._book_status_name(percent_read)}
+                "select": {"name": self._book_status_name(finished)}
             }
 
         try:
@@ -474,13 +472,10 @@ class ReadingListRepository:
             return None
 
     @staticmethod
-    def _book_status_name(percent_read: Optional[float]) -> str:
-        """Reading-status option from Kobo progress (0-100 scale)."""
-        return (
-            _BOOK_STATUS_DONE
-            if (percent_read or 0) >= _BOOK_DONE_PERCENT
-            else _BOOK_STATUS_READING
-        )
+    def _book_status_name(finished: bool) -> str:
+        """Reading-status option; `finished` comes from Book.is_finished, not from
+        the reading percentage (which restarts when a finished book is reopened)."""
+        return _BOOK_STATUS_DONE if finished else _BOOK_STATUS_READING
 
     def _books_wants(self, prop_name: str) -> bool:
         """Whether the Books DB has a property; True too when its schema

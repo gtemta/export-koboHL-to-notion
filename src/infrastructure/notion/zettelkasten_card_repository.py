@@ -20,9 +20,10 @@ as blocks.
 Review scores are deliberately NOT written to Notion. The review gate
 (`CardReviewer`) decides whether a card gets here at all; every card in the DB
 has already passed, so a score column would be noise. The scores live in
-`cards_output/*.json` and the run log.
+`cards_output/*.json` and the run log. The one exception is a card the user
+marked 🔧待修正: tools/revise_cards.py appends its result there, on request, as a
+block the user deletes after reading.
 """
-import hashlib
 import logging
 import re
 from typing import Iterator, List, Optional, Set, Tuple
@@ -32,8 +33,14 @@ from notion_client import Client
 # zettelkasten_generator lives at project root (not yet ported into src/)
 from zettelkasten_generator import ZettelkastenCard
 
+from ...domain.entities.board_card import BoardCard, CardUpdate
 from ...domain.entities.book_card import BookCard
+from ...domain.entities.card_revision import CardBlock
+from ...domain.entities.infographic_spec import MarkedCard
+from ...domain.services.card_revision_rules import is_result_heading
+from ..persistence.card_store import card_source_id
 from .card_visuals import cover_url_for
+from .highlight_page_blocks import split_rich_text
 from .rate_limiter import NotionRateLimiter
 from .reading_list_repository import ReadingListRepository
 from .retry_policy import retry_with_backoff
@@ -47,13 +54,23 @@ _SOURCE_ID_PROPERTY = "來源劃線ID"
 # rich_text holding free concept tags (、-joined); multi_select for fixed categories.
 _KEYWORD_PROPERTY = "Key Word"
 _TAGS_PROPERTY = "Tags"
+# 使用者勾選「要做概念圖」的 checkbox；只由 tools/make_card_infographic.py 建立。
+_INFOGRAPHIC_PROPERTY = "做圖"
+
+# 書頁看板用的欄位；只由 ensure_card_board_columns() 建立，不進一般同步的 schema。
+_ROLE_PROPERTY = "角色"
+_ROLE_OPTIONS = ("主軸", "支柱", "案例")
+_ORDER_PROPERTY = "閱讀順序"
+_RELATED_PROPERTY = "相關卡片"
 
 # 回訪機制用的欄位。加工狀態刻意不叫「狀態」——審核年代那個已退役的 `狀態` 欄
 # 語意完全不同（見 docs/NOTION_OUTPUT_IMPROVEMENTS.md），同名會混淆。
 _STAGE_PROPERTY = "加工狀態"
 _STAGE_UNPROCESSED = "🌱未加工"
+_STAGE_NEEDS_FIX = "🔧待修正"   # 使用者標記：請 tools/revise_cards.py 重審
 _STAGE_REWRITTEN = "🌿已重寫"
 _STAGE_PERMANENT = "🌳永久筆記"
+_STAGE_DISCARDED = "🗑️淘汰"    # 不要這張，但別刪：頁面留著，查重才不會讓它之後長回來
 # 建立日期用 Notion 的 created_time 型別：值由 Notion 自己算，舊卡也立即有值。
 _CREATED_PROPERTY = "建立日期"
 _REVIEWED_PROPERTY = "上次回顧"
@@ -106,14 +123,14 @@ class ZettelkastenCardRepository:
         cards: List[ZettelkastenCard],
         book_title: str,
         source_page_id: Optional[str] = None,
-        percent_read: Optional[float] = None,
+        finished: bool = False,
     ) -> int:
         if not cards:
             return 0
 
         self._ensure_schema()
 
-        books_page_id = self._find_book_page(book_title, source_page_id, percent_read)
+        books_page_id = self._find_book_page(book_title, source_page_id, finished)
         if self._books_database_id and books_page_id is None:
             logger.warning(
                 f"Books DB 找不到也建不了 '{book_title}'，卡片會建立但不會連結「來源」"
@@ -170,11 +187,11 @@ class ZettelkastenCardRepository:
         self,
         book_title: str,
         source_page_id: Optional[str] = None,
-        percent_read: Optional[float] = None,
+        finished: bool = False,
     ) -> Optional[str]:
         """Public entry for backfill tooling: Books-DB page id for a title,
         auto-creating the page when the book isn't listed yet."""
-        return self._find_book_page(book_title, source_page_id, percent_read)
+        return self._find_book_page(book_title, source_page_id, finished)
 
     def ensure_schema(self) -> None:
         """Public entry for backfill tooling: create the optional 卡片盒
@@ -197,15 +214,268 @@ class ZettelkastenCardRepository:
         return self._wants(prop_name)
 
     def list_book_cards(self, books_page_id: str) -> List[BookCard]:
-        """Cards whose 來源 relation points at a Books-DB page (properties only).
+        """Cards whose 來源 relation points at a Books-DB page (properties only),
+        minus the ones the user marked 🗑️淘汰.
 
-        Read-only; used by Reading List page completion to derive 書籍種類.
+        Read-only; used by Reading List page completion to derive 書籍種類 and by
+        card revision for the same-book context. Dedup must not use this: it has
+        to keep seeing discarded cards (see `_existing_source_ids`).
         """
         try:
-            return [self._to_book_card(p) for p in self._cards_linked_to(books_page_id)]
+            return [self._to_book_card(p) for p in self._cards_linked_to(books_page_id)
+                    if not self._is_discarded(p)]
         except Exception as e:
             logger.warning(f"讀取書頁 {books_page_id} 的卡片失敗: {e}")
             return []
+
+    def ensure_infographic_column(self) -> bool:
+        """Create the 做圖 checkbox column if the 卡片盒 lacks it; True only when
+        this call created it.
+
+        Deliberately not part of `_ensure_schema`: that runs on every sync, and
+        this column only matters to tools/make_card_infographic.py. When the
+        schema can't be read we don't write blind (returns False).
+        """
+        known = self._known_properties()
+        if known is None or _INFOGRAPHIC_PROPERTY in known:
+            return False
+        retry_with_backoff(
+            lambda: self._client.databases.update(
+                database_id=self._database_id,
+                properties={_INFOGRAPHIC_PROPERTY: {"checkbox": {}}},
+            ),
+            self._rate_limiter,
+        )
+        self._schema_props = self._fetch_property_names()
+        logger.info(f"卡片盒補上「{_INFOGRAPHIC_PROPERTY}」勾選欄")
+        return True
+
+    def list_cards_marked_for_infographic(self) -> List[MarkedCard]:
+        """Cards whose 做圖 box is ticked. Read-only.
+
+        A 卡片盒 without the column has nothing marked (returns []) — querying a
+        property that does not exist is a 400. When the schema can't be read we
+        just try the query. API failures propagate.
+        """
+        known = self._known_properties()
+        if known is not None and _INFOGRAPHIC_PROPERTY not in known:
+            logger.info(f"卡片盒沒有「{_INFOGRAPHIC_PROPERTY}」欄，視為沒有勾選的卡")
+            return []
+        pages = self._query_all(
+            {"property": _INFOGRAPHIC_PROPERTY, "checkbox": {"equals": True}}
+        )
+        return [
+            MarkedCard(
+                page_id=page.get("id", ""),
+                title=self._plain_title(page),
+                source_id=self._read_source_id_property(page),
+            )
+            for page in pages
+        ]
+
+    def ensure_card_board_columns(self) -> List[str]:
+        """Create whichever of 角色/閱讀順序/相關卡片 the 卡片盒 lacks; returns the
+        names created by this call.
+
+        Like `ensure_infographic_column`, deliberately not part of
+        `_ensure_schema`: only the book-board flow needs these. When the schema
+        can't be read we don't write blind (returns []).
+        """
+        known = self._known_properties()
+        if known is None:
+            return []
+        wanted = {
+            _ROLE_PROPERTY: {"select": {"options": [{"name": n} for n in _ROLE_OPTIONS]}},
+            _ORDER_PROPERTY: {"number": {}},
+            # 單向關聯：只會建出這一欄（雙向的 dual_property 會多生一個反向欄）。
+            _RELATED_PROPERTY: {"relation": {
+                "database_id": self._database_id,
+                "type": "single_property",
+                "single_property": {},
+            }},
+        }
+        missing = {name: body for name, body in wanted.items() if name not in known}
+        if not missing:
+            return []
+        retry_with_backoff(
+            lambda: self._client.databases.update(
+                database_id=self._database_id, properties=missing,
+            ),
+            self._rate_limiter,
+        )
+        self._schema_props = self._fetch_property_names()
+        logger.info(f"卡片盒補上看板欄位：{'、'.join(missing)}")
+        return list(missing)
+
+    def list_board_cards(self) -> List[BoardCard]:
+        """Every titled card with its board fields (properties only), minus the
+        ones the user marked 🗑️淘汰.
+
+        Columns the DB lacks read as blank. API failures propagate on purpose:
+        the caller must not mistake a failed read for "no cards".
+        """
+        pages = self._query_all({"property": "標題", "title": {"is_not_empty": True}})
+        return [self._to_board_card(page) for page in pages if not self._is_discarded(page)]
+
+    def card_text(self, page_id: str) -> str:
+        """Top-level paragraph text of a card page, space-joined. One page of
+        blocks is enough for a card. API failures propagate."""
+        result = retry_with_backoff(
+            lambda: self._client.blocks.children.list(block_id=page_id, page_size=100),
+            self._rate_limiter,
+        ) or {}
+        texts = []
+        for block in result.get("results", []):
+            if block.get("type") != "paragraph":
+                continue
+            rich = (block.get("paragraph") or {}).get("rich_text") or []
+            text = "".join(p.get("plain_text", "") for p in rich).strip()
+            if text:
+                texts.append(text)
+        return " ".join(texts)
+
+    def list_cards_marked_for_revision(self) -> List[BoardCard]:
+        """Cards the user marked 🔧待修正. Read-only.
+
+        A 卡片盒 without the column has nothing marked (returns []) — querying a
+        property that does not exist is a 400. API failures propagate.
+        """
+        known = self._known_properties()
+        if known is not None and _STAGE_PROPERTY not in known:
+            logger.info(f"卡片盒沒有「{_STAGE_PROPERTY}」欄，視為沒有標記的卡")
+            return []
+        pages = self._query_all(
+            {"property": _STAGE_PROPERTY, "select": {"equals": _STAGE_NEEDS_FIX}}
+        )
+        return [self._to_board_card(page) for page in pages]
+
+    def read_card_blocks(self, page_id: str) -> List[CardBlock]:
+        """A card page in reading order, nested blocks flattened in place.
+
+        Unlike `card_text` this keeps every block type, because hand-edited cards
+        use lists and quotes. The old 📖 callout is metadata, not content, and an
+        earlier review result is not read into. One page of blocks per level is
+        enough for a card. API failures propagate.
+        """
+        blocks: List[CardBlock] = []
+        result = retry_with_backoff(
+            lambda: self._client.blocks.children.list(block_id=page_id, page_size=100),
+            self._rate_limiter,
+        ) or {}
+        for block in result.get("results", []):
+            if is_chapter_callout(block):
+                continue
+            kind = block.get("type", "")
+            rich = (block.get(kind) or {}).get("rich_text") or []
+            text = "".join(p.get("plain_text", "") for p in rich)
+            blocks.append(CardBlock(kind, text))
+            if block.get("has_children") and not is_result_heading(kind, text.strip()):
+                blocks.extend(self.read_card_blocks(block.get("id", "")))
+        return blocks
+
+    def append_revision_result(self, page_id: str, heading: str, lines: List[str]) -> None:
+        """Append one collapsed review result to the end of a card page. The
+        card's own text is never touched. API failures propagate."""
+        toggle = {
+            "object": "block",
+            "type": "toggle",
+            "toggle": {
+                "rich_text": split_rich_text(heading),
+                "children": [
+                    {
+                        "object": "block",
+                        "type": "paragraph",
+                        "paragraph": {"rich_text": split_rich_text(line)},
+                    }
+                    for line in lines
+                ],
+            },
+        }
+        retry_with_backoff(
+            lambda: self._client.blocks.children.append(block_id=page_id, children=[toggle]),
+            self._rate_limiter,
+        )
+
+    def book_title(self, book_page_id: str) -> str:
+        """Title of a Books-DB page. API failures propagate."""
+        page = retry_with_backoff(
+            lambda: self._client.pages.retrieve(page_id=book_page_id),
+            self._rate_limiter,
+        ) or {}
+        return ReadingListRepository.page_title(page)
+
+    def list_chapter_callouts(self) -> List[Tuple[str, str, str]]:
+        """(card title, block id, text) of every top-level 📖 chapter callout in
+        the card box. One page of blocks per card is enough. API failures
+        propagate on purpose: a failed read must never look like "nothing to
+        clean"."""
+        found: List[Tuple[str, str, str]] = []
+        for page in self._query_all({"property": "標題", "title": {"is_not_empty": True}}):
+            page_id = page.get("id", "")
+            result = retry_with_backoff(
+                lambda pid=page_id: self._client.blocks.children.list(
+                    block_id=pid, page_size=100
+                ),
+                self._rate_limiter,
+            ) or {}
+            for block in result.get("results", []):
+                if not is_chapter_callout(block):
+                    continue
+                rich = (block.get("callout") or {}).get("rich_text") or []
+                text = "".join(p.get("plain_text", "") for p in rich).strip()
+                found.append((self._plain_title(page), block.get("id", ""), text))
+        return found
+
+    def delete_block(self, block_id: str) -> None:
+        """Archive one block. API failures propagate."""
+        retry_with_backoff(
+            lambda: self._client.blocks.delete(block_id=block_id),
+            self._rate_limiter,
+        )
+
+    def update_board_fields(self, update: CardUpdate) -> None:
+        """Write the non-None board fields of one card in a single call;
+        nothing to write → no API call. API failures propagate."""
+        props: dict = {}
+        if update.role is not None:
+            props[_ROLE_PROPERTY] = {"select": {"name": update.role}}
+        if update.reading_order is not None:
+            props[_ORDER_PROPERTY] = {"number": update.reading_order}
+        if update.related_ids is not None:
+            props[_RELATED_PROPERTY] = {"relation": [{"id": i} for i in update.related_ids]}
+        if not props:
+            return
+        retry_with_backoff(
+            lambda: self._client.pages.update(page_id=update.page_id, properties=props),
+            self._rate_limiter,
+        )
+
+    @classmethod
+    def _to_board_card(cls, page: dict) -> BoardCard:
+        props = (page or {}).get("properties") or {}
+        sources = (props.get("來源") or {}).get("relation") or []
+        related = props.get(_RELATED_PROPERTY) or {}
+        return BoardCard(
+            page_id=page.get("id", ""),
+            book_page_id=(sources[0].get("id", "") if sources else ""),
+            title=cls._plain_title(page),
+            source_id=cls._read_source_id_property(page),
+            created_time=page.get("created_time", ""),
+            role=((props.get(_ROLE_PROPERTY) or {}).get("select") or {}).get("name", ""),
+            reading_order=(props.get(_ORDER_PROPERTY) or {}).get("number"),
+            related_ids=tuple(r.get("id", "") for r in related.get("relation") or []),
+            related_complete=not related.get("has_more"),
+        )
+
+    @staticmethod
+    def _is_discarded(page: dict) -> bool:
+        stage = ((page or {}).get("properties") or {}).get(_STAGE_PROPERTY) or {}
+        return (stage.get("select") or {}).get("name") == _STAGE_DISCARDED
+
+    @staticmethod
+    def _plain_title(page: dict) -> str:
+        prop = ((page or {}).get("properties") or {}).get("標題") or {}
+        return "".join(p.get("plain_text", "") for p in prop.get("title") or []).strip()
 
     @staticmethod
     def _to_book_card(page: dict) -> BookCard:
@@ -310,8 +580,10 @@ class ZettelkastenCardRepository:
                 "select": {
                     "options": [
                         {"name": _STAGE_UNPROCESSED},
+                        {"name": _STAGE_NEEDS_FIX},
                         {"name": _STAGE_REWRITTEN},
                         {"name": _STAGE_PERMANENT},
+                        {"name": _STAGE_DISCARDED},
                     ]
                 }
             }
@@ -345,28 +617,32 @@ class ZettelkastenCardRepository:
         self,
         book_title: str,
         source_page_id: Optional[str] = None,
-        percent_read: Optional[float] = None,
+        finished: bool = False,
     ) -> Optional[str]:
         """E4: Books-DB page for a card's 來源 relation — reverse lookup → title
         match → auto-create, implemented in ReadingListRepository."""
         if self._reading_list is None:
             return None
         return self._reading_list.resolve_or_create(
-            book_title, source_page_id, percent_read
+            book_title, source_page_id, finished
         )
 
     def _cards_linked_to(self, books_page_id: str) -> Iterator[dict]:
         """Every 卡片盒 page whose 來源 relation contains `books_page_id`, all
         pages of results. Raises on API failure — callers decide how to degrade.
         """
+        yield from self._query_all(
+            {"property": "來源", "relation": {"contains": books_page_id}}
+        )
+
+    def _query_all(self, filter_: dict) -> Iterator[dict]:
+        """Every 卡片盒 page matching `filter_`, all pages of results.
+        Raises on API failure — callers decide how to degrade."""
         cursor: Optional[str] = None
         while True:
             kwargs = {
                 "database_id": self._database_id,
-                "filter": {
-                    "property": "來源",
-                    "relation": {"contains": books_page_id},
-                },
+                "filter": filter_,
                 "page_size": 100,
             }
             if cursor:
@@ -419,16 +695,8 @@ class ZettelkastenCardRepository:
 
     @staticmethod
     def _card_source_id(card: ZettelkastenCard) -> str:
-        """Stable id for the source highlight a card came from.
-
-        Prefers the Kobo BookmarkID; falls back to a hash of the highlight text
-        so cards still dedup even when no BookmarkID is available.
-        """
-        bookmark_id = getattr(card, "source_bookmark_id", "") or ""
-        if bookmark_id.strip():
-            return bookmark_id.strip()
-        basis = (card.source_highlight or card.title or "").encode("utf-8")
-        return "sha1:" + hashlib.sha1(basis).hexdigest()[:12]
+        """Stable id for the source highlight a card came from (see card_source_id)."""
+        return card_source_id(card)
 
     @classmethod
     def _filter_new_cards(
@@ -576,25 +844,19 @@ class ZettelkastenCardRepository:
                 },
             })
 
-        # 章名可能被 _clean_chapter_reference 清成空字串（誤判成章名的劃線內文），
-        # 但進度是 Kobo 硬數據、永遠可信，不該一起消失。
-        if card.chapter_reference or card.chapter_progress:
-            progress = (
-                f"（進度 {card.chapter_progress:.0%}）"
-                if card.chapter_progress else ""
-            )
-            blocks.append({
-                "object": "block",
-                "type": "callout",
-                "callout": {
-                    "icon": {"type": "emoji", "emoji": "📖"},
-                    "rich_text": [{"type": "text", "text": {
-                        "content": f"{card.chapter_reference}{progress}"
-                    }}],
-                },
-            })
-
         return blocks
+
+
+def is_chapter_callout(block: dict) -> bool:
+    """True for the 📖 chapter/progress callout old cards carry (icon emoji 📖).
+
+    A callout with children never matches: sync only ever wrote childless ones,
+    so one with children was hand-edited, and deleting it would archive the
+    nested content too."""
+    if (block or {}).get("type") != "callout" or block.get("has_children"):
+        return False
+    icon = (block.get("callout") or {}).get("icon") or {}
+    return icon.get("type") == "emoji" and icon.get("emoji") == "📖"
 
 
 def _paragraph(text: str) -> dict:
