@@ -31,8 +31,10 @@ class NotionRepository(ABC):
     
     @abstractmethod
     def replace_book_highlights(self, page_id: str, highlights: List[Highlight],
-                                finished: bool = False) -> bool:
-        """重建頁面劃線：刪除同步產生的 block 後重新上傳。會刪到使用者內容時整頁不動，回傳 False"""
+                                finished: bool = False,
+                                allow_removal: bool = False) -> Optional[str]:
+        """重建頁面劃線：刪除同步產生的 block 後重新上傳。成功回傳 None；會刪到使用者內容、
+        或 Kobo 已經沒有的劃線（`allow_removal` 時允許）則整頁不動，回傳原因"""
         pass
 
     @abstractmethod
@@ -40,8 +42,8 @@ class NotionRepository(ABC):
         """勾選 Exported（讀完過且劃線已是最新）；沒有對應的取消操作"""
         pass
 
-    def rebuild_blocked_reason(self, page_id: str,
-                               highlights: List[Highlight]) -> Optional[str]:
+    def rebuild_blocked_reason(self, page_id: str, highlights: List[Highlight],
+                               allow_removal: bool = False) -> Optional[str]:
         """現在重建會被跳過的原因；None＝可以重建。只讀取"""
         return None
 

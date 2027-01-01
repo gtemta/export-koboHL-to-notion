@@ -8,7 +8,7 @@ class HighlightPage:
     """一本書的劃線頁。"""
     page_id: str
     exported: bool
-    synced_count: Optional[int]  # 上次完整上傳的劃線數；None＝沒記錄過，或上次沒跑完
+    synced_count: Optional[int]  # 上次完整上傳的劃線數；None＝沒記錄過，負數＝重建到一半
 
 
 @dataclass(frozen=True)

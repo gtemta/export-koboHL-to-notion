@@ -49,7 +49,7 @@ class Settings:
         default_factory=lambda: list(DEFAULT_TAG_CATEGORIES)
     )
     # RESYNC_HIGHLIGHTS：空=停用；"all"=全部；否則為書名子字串清單。
-    # 符合的已匯出書籍會刪除同步產生的 block 後重建劃線內容。
+    # 符合的書以 Kobo 為準重建劃線頁，劃線數沒變也重建。
     resync_highlights: List[str] = field(default_factory=list)
     # READING_LIST_PAGES：空=停用；"all"=全部；否則為書名子字串清單（語法同 RESYNC_HIGHLIGHTS）。
     # 命中的書會在同步後補完「同步自動建立」的 Reading List 書頁。

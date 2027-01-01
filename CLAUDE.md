@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ### Primary entry (clean architecture)
 - **Sync to Notion**: `python main.py`
 - **Rebuild existing pages**: `RESYNC_HIGHLIGHTS=書名子字串 python main.py`（或 `all`）—
-  劃線數沒變也重建劃線頁（改了註記、刪了又加）。Kobo 有新劃線時平常的同步就會自動重建，不需要它。
+  劃線數沒變也重建劃線頁，並以 Kobo 為準（改了註記、在 Kobo 刪了劃線）。Kobo 有新劃線時平常的同步就會自動重建，不需要它。
   有使用者內容、或書庫比 Notion 舊的書會跳過；規則見「Exported 與劃線重建」。可先搭 `DRY_RUN=true` 預覽。
 - **Complete Reading List pages**: `READING_LIST_PAGES=書名子字串 python main.py`（或 `all`）—
   只處理同步自動建立的 📚 Personal Reading List 頁：空白頁寫入「心得摘錄」六段版面、書封、
@@ -422,11 +422,15 @@ quote 的 child。純 block 建構在 `highlight_page_blocks.py`（rich_text >20
 - **讀完過**（`Book.is_finished`）＝ `ReadStatus = 2`、有 `LastTimeFinishedReading`、或 `Event.EventType = 5`，任一即可。
   **不看百分比**：重新打開讀完的書會從 1% 重來。EventType 5 沒有官方說明，是依日期吻合（29/32 本）推測的。
 - **要不要重建只看 `已同步劃線數`**（程式自動建立的數字欄），不看 `Exported`：Kobo 比較多、或欄位空白 → 整份重建；
-  相同 → 不動；Kobo 比較少 → 只記 WARNING，因為少掉的可能只剩 Notion 才有。重建前先清空這個數字，全部上傳完才
-  寫回，中途斷掉下次會再重建。**絕不附加**。
+  相同 → 不動；Kobo 比較少 → 只記 WARNING，因為少掉的可能只剩 Notion 才有。重建期間這個數字是 `-1`，全部上傳完才
+  換成真正的數字，中途斷掉下次會再重建；不用空白，是為了同名頁有兩個時分得出正在修的那一頁。**絕不附加**。
 - **重建只刪自己建立的**：最上層、由這個 integration 建立的 heading_1／bulleted_list_item／callout／divider，以及文字
   等於劃線的 paragraph（舊版面的重複）。要刪的區塊裡有別人建立或編輯過的內容、或劃線是別的 integration 建的 →
   整本跳過並記 WARNING。頂層 quote／heading_2／image 等一律保留，勿加入刪除清單。
+- **Notion 上有 Kobo 找不到的劃線也整本跳過**：書重新下載後舊劃線會消失，只比數量看不出來。劃線拉長（舊文字整段還在
+  新的裡面）不算。在 Kobo 刪掉或縮短劃線之後，要用 `RESYNC_HIGHLIGHTS` 指定那本書，才會以 Kobo 為準。
+- **跳過的書在同步最後集中列出**（`SyncResult.skipped_highlights`），不算失敗，所以 43/43 不代表每本都更新了劃線。
+- **兩本書的頁名相同**（頁名只取冒號前）→ 兩本都不處理並記為錯誤，否則會共用一頁、互相蓋掉劃線。
 - **Notion 留言會隨重建消失**，integration 沒有讀留言的權限，偵測不到。
 - **認頁面要書名完全相同**，狀態以 `pages.retrieve` 為準（query 索引會延遲約 2 分鐘）。查詢失敗就讓那本書失敗，
   不可當成「沒有這本書」而另建一頁。
@@ -472,7 +476,8 @@ Run legacy via `python -m legacy.uploadToNotion` (the module adjusts `sys.path` 
   - `DRY_RUN`: `true` = reads as normal, Notion writes logged only, card flow skipped (default `false`)
   - `RESYNC_HIGHLIGHTS`: empty = off; `all` or comma-separated title substrings —
     rebuild matching books even when the highlight count is unchanged (page id/relations stable;
-    skipped when it would delete user content or the local library is older than Notion)
+    allows removing highlights Kobo no longer has; still skipped when it would delete user content or
+    the local library is older than Notion)
   - `READING_LIST_PAGES`: empty = off; `all` or comma-separated title substrings — complete
     sync-created 📚 Personal Reading List pages (layout, cover, card board, 書籍種類; only
     empty parts are written). Needs `NOTION_BOOKS_DATABASE_ID`; board + 書籍種類 also need
@@ -547,6 +552,7 @@ Run legacy via `python -m legacy.uploadToNotion` (the module adjusts `sys.path` 
 - Logging: `src/infrastructure/container.setup_file_and_console_logging()` configures a rotating file handler (`logs/kobo_notion_sync.log`, 2MB × 3) plus console output.
 - Thread-safety: SQLite connections opened per call via context manager; Notion rate limiter uses a Lock.
 - Retry: 404/409/429 get exponential backoff in `retry_with_backoff` (429 also honours `Retry-After`). Other Notion errors bubble up.
+  新增類的寫入（append、建頁）要帶 `idempotent=False`：回覆遺失時不重送，因為 Notion 可能已經存下來，重送會多一份。
   判斷一律看 `e.status`，**不可在訊息裡找數字**：Notion 的訊息不含狀態碼，2027-01-01 前因此從未真的重試過限流。
 - 限速器只管單一 process：**不要同時跑兩支會讀寫 Notion 的工具**，合計會超過約 3 req/s 而被限流。
 - 閱讀進度不倒退：`update_book_metadata` 先比 Notion 的 `LastReadDate`，本機書庫較舊（或讀不到頁面）就不寫
@@ -590,5 +596,8 @@ Run legacy via `python -m legacy.uploadToNotion` (the module adjusts `sys.path` 
   同名檔案以來源劃線ID區分的機制只在「同書」內生效；(6) `find_by_source_id`／`book_cards` 每次呼叫
   都重讀全部 `cards_output/*.json`，勾選的卡多時會變慢（目前量級可忽略）；(7) 卡片盒若已存在一個
   **非 checkbox 型別**的「做圖」欄，查詢用的 checkbox 篩選會 400（未驗證，也沒有型別檢查）。
-- **非冪等寫入的重試**：`retry_with_backoff` 對 append blocks、`POST /views` 逾時重試，若第一次其實
-  已成功會重複寫入（gallery 至多重複一次：下次同步「筆記圖」段已非空白）。
+- **非冪等寫入的重試**：劃線頁已解（`idempotent=False`）；書頁版面、卡片、`POST /views` 仍會在逾時後重送，若第一次
+  其實已成功會重複寫入（看板至多重複一次：下次同步「筆記圖」段已非空白）。
+- **Notion 回 5xx 不重試**：一次 502 就讓那本書失敗，下次同步才補上。
+- **書庫讀不到時看板順序會錯**：`KoboBookPositions` 打不開 `KoboReader.sqlite` 只記 WARNING，卡片改依建立時間編號；
+  工具只填空白，之後不會自己更正。跑 `tools/build_card_board.py` 前先確認書庫在。

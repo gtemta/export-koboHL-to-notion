@@ -29,15 +29,15 @@ class FakeNotionRepository:
     def sync_book_highlights(self, page_id, highlights, finished=False):
         self.write_calls.append(("sync", page_id))
 
-    def replace_book_highlights(self, page_id, highlights, finished=False):
+    def replace_book_highlights(self, page_id, highlights, finished=False,
+                                allow_removal=False):
         self.write_calls.append(("replace", page_id))
-        return True
 
     def mark_exported(self, page_id):
         self.write_calls.append(("mark", page_id))
 
-    def rebuild_blocked_reason(self, page_id, highlights):
-        self.reason_lookups.append(page_id)
+    def rebuild_blocked_reason(self, page_id, highlights, allow_removal=False):
+        self.reason_lookups.append((page_id, allow_removal))
         return self.blocked_reason
 
     def has_newer_reading_progress(self, page_id, book):
@@ -62,7 +62,7 @@ class TestDryRunNotionRepository(unittest.TestCase):
         self.repo.prepare_highlight_sync()
         self.repo.create_book_entry("測試書")
         self.repo.sync_book_highlights("page-1", [highlight], finished=True)
-        self.assertTrue(
+        self.assertIsNone(
             self.repo.replace_book_highlights("page-1", [highlight], finished=True))
         self.repo.mark_exported("page-1")
         self.repo.update_book_metadata("page-1", book)
@@ -78,9 +78,10 @@ class TestDryRunNotionRepository(unittest.TestCase):
         self.inner.blocked_reason = "裡面有使用者的內容"
         with self.assertLogs("src.infrastructure.notion.dry_run_notion_repository",
                              "INFO") as logs:
-            self.assertFalse(self.repo.replace_book_highlights("page-1", []))
+            reason = self.repo.replace_book_highlights("page-1", [], allow_removal=True)
+        self.assertEqual(reason, "裡面有使用者的內容")
         self.assertIn("將跳過重建", logs.output[0])
-        self.assertIn("裡面有使用者的內容", logs.output[0])
+        self.assertEqual(self.inner.reason_lookups, [("page-1", True)])
 
     def test_fake_page_is_never_looked_up(self):
         self.repo.replace_book_highlights("dry-run-page-1", [])

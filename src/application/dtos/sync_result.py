@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List
 
 
@@ -8,6 +8,8 @@ class SyncResult:
     total_books: int
     successful_syncs: int
     errors: List[str] = None
+    # 這輪沒有更新劃線的書與原因（不算失敗：書的其他資料照常更新）
+    skipped_highlights: List[str] = field(default_factory=list)
 
     def __post_init__(self):
         if self.errors is None:

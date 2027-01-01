@@ -4,6 +4,7 @@ import unittest
 from src.domain.entities.highlight import Highlight
 from src.domain.entities.highlight_page import PageBlock
 from src.domain.services.highlight_sync_rules import (
+    REBUILD_IN_PROGRESS,
     RebuildPlan,
     needs_rebuild,
     plan_rebuild,
@@ -27,6 +28,9 @@ class TestNeedsRebuild(unittest.TestCase):
         self.assertTrue(needs_rebuild(15, 14, False))
         self.assertTrue(needs_rebuild(14, 14, True))
         self.assertFalse(needs_rebuild(14, 14, False))
+
+    def test_interrupted_rebuild_is_rebuilt_again(self):
+        self.assertTrue(needs_rebuild(1, REBUILD_IN_PROGRESS, False))
 
     def test_fewer_highlights_on_kobo_needs_an_explicit_request(self):
         """少掉的劃線可能只剩 Notion 才有（書重新下載後遺失）。"""
@@ -101,6 +105,34 @@ class TestPlanRebuild(unittest.TestCase):
             plan = plan_rebuild([foreign], ["劃線"], TITLE)
             self.assertEqual(plan.delete_ids, ())
             self.assertTrue(plan.blocked_reason)
+
+    def test_highlight_missing_from_kobo_blocks_the_rebuild(self):
+        """書重新下載後劃線遺失、再畫了更多條：數量變多，但舊的只剩 Notion 有。"""
+        for page in (
+            [b("c", "heading_1", "第一章", children=[
+                b("s", "heading_2", "小節", children=[b("q", "quote", "只剩這裡有")])])],
+            [b("o", "bulleted_list_item", "只剩這裡有")],
+        ):
+            plan = plan_rebuild(page, ["新劃線一", "新劃線二"], TITLE)
+            self.assertEqual(plan.delete_ids, ())
+            self.assertIn("只剩這裡有", plan.blocked_reason)
+            self.assertIn("RESYNC_HIGHLIGHTS", plan.blocked_reason)
+
+    def test_explicit_request_may_remove_missing_highlights(self):
+        page = [b("c", "heading_1", "第一章", children=[b("q", "quote", "Kobo 上刪掉的")])]
+        plan = plan_rebuild(page, ["新劃線"], TITLE, allow_removal=True)
+        self.assertEqual(plan, RebuildPlan(("c",), None))
+
+    def test_explicit_request_never_removes_user_content(self):
+        note = b("n", "paragraph", "我的筆記", created_by_sync=False)
+        page = [b("c", "heading_1", "第一章", children=[note])]
+        self.assertTrue(plan_rebuild(page, [], TITLE, allow_removal=True).blocked_reason)
+
+    def test_extended_highlight_does_not_block(self):
+        """在 Kobo 把劃線拉長：舊文字整段都還在新的裡面。"""
+        page = [b("c", "heading_1", "第一章", children=[b("q", "quote", "中間 一段")])]
+        plan = plan_rebuild(page, ["前面中間一段後面"], TITLE)
+        self.assertEqual(plan, RebuildPlan(("c",), None))
 
     def test_blank_page_has_nothing_to_delete(self):
         self.assertEqual(plan_rebuild([], ["劃線"], TITLE), RebuildPlan((), None))

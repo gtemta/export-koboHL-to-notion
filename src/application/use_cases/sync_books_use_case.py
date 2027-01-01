@@ -1,4 +1,5 @@
 import logging
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, List, Optional, Tuple
 
@@ -55,10 +56,11 @@ class SyncBooksUseCase:
         # (書, 劃線頁 id)：as_completed 迴圈跑在主執行緒，append 不需要鎖
         synced: List[Tuple[Book, str]] = []
 
+        books = self._without_shared_titles(books, result)
         # 使用線程池並行處理
-        with ThreadPoolExecutor(max_workers=min(self.max_workers, len(books))) as executor:
+        with ThreadPoolExecutor(max_workers=max(1, min(self.max_workers, len(books)))) as executor:
             future_to_book = {
-                executor.submit(self._process_single_book, book): book
+                executor.submit(self._process_single_book, book, result): book
                 for book in books
             }
 
@@ -79,10 +81,28 @@ class SyncBooksUseCase:
 
         self._complete_reading_list_pages(synced, result)
 
+        if result.skipped_highlights:
+            self.logger.warning(
+                f"{len(result.skipped_highlights)} 本書這次沒有更新劃線：\n  "
+                + "\n  ".join(result.skipped_highlights))
         self.logger.info(
             f"同步完成。成功: {result.successful_syncs}/{result.total_books} "
             f"({result.success_rate:.1f}%)")
         return result
+
+    def _without_shared_titles(self, books: List[Book], result: SyncResult) -> List[Book]:
+        """劃線頁的標題只取冒號前；兩本書共用一頁會互相蓋掉劃線，所以都不處理。"""
+        counts = Counter(book.get_clean_title() for book in books)
+        unique: List[Book] = []
+        for book in books:
+            title = book.get_clean_title()
+            if counts[title] == 1:
+                unique.append(book)
+                continue
+            error_msg = f"有 {counts[title]} 本書的劃線頁都叫「{title}」，為免互相覆蓋而不處理: {book.title}"
+            result.add_error(error_msg)
+            self.logger.error(error_msg)
+        return unique
 
     def _complete_reading_list_pages(self, synced: List[Tuple[Book, str]],
                                      result: SyncResult) -> None:
@@ -103,7 +123,7 @@ class SyncBooksUseCase:
                 result.add_error(error_msg)
                 self.logger.error(error_msg, exc_info=True)
 
-    def _process_single_book(self, book: Book) -> Optional[str]:
+    def _process_single_book(self, book: Book, result: SyncResult) -> Optional[str]:
         """處理單本書籍；成功回傳劃線頁 id，失敗回傳 None"""
         try:
             title = book.get_clean_title()
@@ -119,7 +139,9 @@ class SyncBooksUseCase:
                     page_id, highlights, finished=book.is_finished)
             else:
                 page_id = page.page_id
-                self._refresh_highlights(book, title, page, highlights)
+                skip_reason = self._refresh_highlights(book, title, page, highlights)
+                if skip_reason:
+                    result.skipped_highlights.append(f"{title}：{skip_reason}")
 
             # 產生 Zettelkasten 卡片並上傳卡片盒（若已啟用）；已有的卡由 repo 內 dedup 擋下
             if self.card_use_case is not None:
@@ -146,24 +168,21 @@ class SyncBooksUseCase:
         return highlights
 
     def _refresh_highlights(self, book: Book, title: str, page: HighlightPage,
-                            highlights: List[Highlight]) -> None:
-        """既有的劃線頁：需要時整份重建，絕不附加；是否重建看劃線數，不看 Exported。"""
+                            highlights: List[Highlight]) -> Optional[str]:
+        """既有的劃線頁：需要時整份重建，絕不附加；是否重建看劃線數，不看 Exported。
+        該更新卻沒更新時回傳原因。"""
+        forced = self.should_resync(title)
         kobo_count = uploadable_count(highlights)
-        if needs_rebuild(kobo_count, page.synced_count, self.should_resync(title)):
+        if needs_rebuild(kobo_count, page.synced_count, forced):
             if self.notion_repo.has_newer_reading_progress(page.page_id, book):
-                self.logger.warning(
-                    f"{title}: Notion 的閱讀紀錄比這份書庫新，不重建劃線（請換上最新的 KoboReader.sqlite）")
-                return
-            self.logger.info(
-                f"{title}: 重建劃線（Notion 記錄 {page.synced_count} 條，Kobo {kobo_count} 條）")
-            rebuilt = self.notion_repo.replace_book_highlights(
-                page.page_id, highlights, finished=book.is_finished)
-            if not rebuilt:
-                self.logger.warning(f"{title}: 劃線頁裡有不能刪的內容，這次沒有更新劃線")
-        elif kobo_count != page.synced_count:
-            self.logger.warning(
-                f"{title}: Kobo 的劃線（{kobo_count} 條）比 Notion 上的（{page.synced_count} 條）少，"
-                "不自動刪除；確認要以 Kobo 為準時用 RESYNC_HIGHLIGHTS 重建")
-        elif book.is_finished and not page.exported:
+                return "Notion 的閱讀紀錄比這份書庫新，請換上最新的 KoboReader.sqlite"
+            self.logger.info(f"{title}: 重建劃線（Kobo {kobo_count} 條）")
+            return self.notion_repo.replace_book_highlights(
+                page.page_id, highlights, finished=book.is_finished, allow_removal=forced)
+        if kobo_count != page.synced_count:
+            return (f"Kobo 的劃線（{kobo_count} 條）比 Notion 上的（{page.synced_count} 條）少，不自動刪除；"
+                    "確認要以 Kobo 為準時用 RESYNC_HIGHLIGHTS")
+        if book.is_finished and not page.exported:
             self.logger.info(f"{title}: 讀完過且劃線已是最新，勾選 Exported")
             self.notion_repo.mark_exported(page.page_id)
+        return None

@@ -2,6 +2,8 @@
 import unittest
 from types import SimpleNamespace
 
+import httpx
+
 from src.domain.entities.highlight import Highlight
 from src.domain.entities.highlight_page import HighlightPage
 from src.infrastructure.notion.highlight_page_blocks import PAGE_TITLE
@@ -33,7 +35,7 @@ def page(page_id, exported=False, count=None, created="2026-01-01T00:00:00.000Z"
 
 class _FakeClient:
     def __init__(self, blocks=None, pages=(), query_results=None, schema=None,
-                 page_size=100, fail_on_delete=None):
+                 page_size=100, fail_on_delete=None, lose_reply_of_append=None):
         self.calls = []
         self._blocks = blocks or {}
         self._pages = {p["id"]: p for p in pages}
@@ -41,6 +43,7 @@ class _FakeClient:
         self._schema = schema if schema is not None else {}
         self._page_size = page_size
         self._fail_on_delete = fail_on_delete
+        self._lose_reply_of_append = lose_reply_of_append
         self._new_ids = 0
         self.users = SimpleNamespace(me=lambda: {"id": ME})
         self.databases = SimpleNamespace(
@@ -48,7 +51,8 @@ class _FakeClient:
             update=lambda **kw: self._record("schema", kw["properties"]))
         self.pages = SimpleNamespace(
             retrieve=lambda page_id: self._pages[page_id],
-            update=lambda page_id, properties: self._record("props", properties))
+            update=lambda page_id, properties: self._record("props", properties),
+            create=self._create_page)
         self.blocks = SimpleNamespace(
             delete=self._delete,
             children=SimpleNamespace(list=self._list, append=self._append))
@@ -73,11 +77,17 @@ class _FakeClient:
 
     def _append(self, block_id, children):
         self._record("append", block_id)
+        if len(self.kinds("append")) == self._lose_reply_of_append:
+            raise httpx.ReadTimeout("Notion 存下來了，但回覆遺失")
         results = []
         for _ in children:
             self._new_ids += 1
             results.append({"id": f"new-{self._new_ids}"})
         return {"results": results}
+
+    def _create_page(self, parent, properties):
+        self._record("create")
+        raise httpx.ReadTimeout("Notion 建好了，但回覆遺失")
 
     def _delete(self, block_id):
         if block_id == self._fail_on_delete:
@@ -157,6 +167,15 @@ class TestFindHighlightPage(unittest.TestCase):
                 found = _repo(_FakeClient(pages=order)).find_highlight_page("書")
                 self.assertEqual(found.page_id, expected)
 
+    def test_interrupted_page_beats_an_older_empty_one(self):
+        """重建中斷的頁要接著修，不能換到比較早建立的空白頁；查詢結果也可能是舊的。"""
+        empty = page("empty", created="2026-04-19T00:00:00.000Z")
+        broken = page("broken", count=-1, created="2026-04-23T00:00:00.000Z")
+        stale = page("broken", count=None, created="2026-04-23T00:00:00.000Z")
+        client = _FakeClient(pages=[empty, broken], query_results=[empty, stale])
+        self.assertEqual(
+            _repo(client).find_highlight_page("書"), HighlightPage("broken", False, -1))
+
     def test_lookup_error_is_raised(self):
         """吞掉錯誤會被當成「沒有這本書」而另建一頁。"""
         client = _FakeClient(query_results=ConnectionError("斷線"))
@@ -182,43 +201,68 @@ class TestUploadState(unittest.TestCase):
         self.assertEqual(client.calls, [("props", {"Exported": {"checkbox": True}})])
 
 
+class TestLostReplies(unittest.TestCase):
+    """Notion 已經存下來但回覆遺失：重送會多一份，還會被記錄成完整。"""
+
+    def test_lost_append_reply_stops_without_recording_a_count(self):
+        for nth in (1, 2):
+            client = _FakeClient(lose_reply_of_append=nth)
+            with self.assertRaises(httpx.ReadTimeout):
+                _repo(client).sync_book_highlights("p1", [hl("一")], finished=True)
+            self.assertEqual(len(client.kinds("append")), nth)
+            self.assertEqual(client.kinds("props"), [])
+
+    def test_lost_create_reply_does_not_create_a_second_page(self):
+        client = _FakeClient()
+        self.assertIsNone(_repo(client).create_book_entry("書"))
+        self.assertEqual(client.calls, [("create",)])
+
+
 class TestReplace(unittest.TestCase):
     def _page_blocks(self):
         return {
             "p1": [raw("t", "heading_1", PAGE_TITLE),
                    raw("c", "heading_1", "第一章", has_children=True),
                    raw("mine", "paragraph", "我的筆記", by=USER)],
-            "c": [raw("q", "quote", "舊劃線")],
+            "c": [raw("q", "quote", "劃線")],
         }
 
-    def test_count_is_cleared_before_deleting_and_written_last(self):
+    def test_page_is_marked_in_progress_before_deleting(self):
         client = _FakeClient(blocks=self._page_blocks())
-        self.assertTrue(_repo(client).replace_book_highlights("p1", [hl("新劃線")]))
+        self.assertIsNone(
+            _repo(client).replace_book_highlights("p1", [hl("劃線"), hl("新劃線")]))
         self.assertEqual(client.kinds("props", "delete", "append"), [
-            ("props", {COUNT: {"number": None}}),
+            ("props", {COUNT: {"number": -1}}),
             ("delete", "t"), ("delete", "c"),
             ("append", "p1"), ("append", "new-2"),
-            ("props", {COUNT: {"number": 1}}),
+            ("props", {COUNT: {"number": 2}}),
         ])
 
-    def test_interrupted_rebuild_leaves_the_count_cleared(self):
+    def test_interrupted_rebuild_stays_marked_in_progress(self):
         client = _FakeClient(blocks=self._page_blocks(), fail_on_delete="c")
         with self.assertRaises(ConnectionError):
-            _repo(client).replace_book_highlights("p1", [hl("新劃線")])
-        self.assertEqual(client.kinds("props"), [("props", {COUNT: {"number": None}})])
+            _repo(client).replace_book_highlights("p1", [hl("劃線"), hl("新劃線")])
+        self.assertEqual(client.kinds("props"), [("props", {COUNT: {"number": -1}})])
 
     def test_blocked_page_is_not_touched(self):
         blocks = self._page_blocks()
         blocks["c"].append(raw("n", "paragraph", "寫在章節裡的筆記", by=USER))
         client = _FakeClient(blocks=blocks)
         repo = _repo(client)
-        with self.assertLogs("src.infrastructure.notion.notion_api_repository",
-                             "WARNING") as logs:
-            self.assertFalse(repo.replace_book_highlights("p1", [hl("新劃線")]))
-        reason = repo.rebuild_blocked_reason("p1", [hl("新劃線")])
+        reason = repo.replace_book_highlights("p1", [hl("劃線"), hl("新劃線")])
         self.assertTrue(reason)
-        self.assertIn(reason, logs.output[0])
+        self.assertEqual(
+            repo.rebuild_blocked_reason("p1", [hl("劃線"), hl("新劃線")]), reason)
         self.assertEqual(client.kinds("props", "delete", "append"), [])
+
+    def test_removing_missing_highlights_needs_permission(self):
+        repo = _repo(_FakeClient(blocks=self._page_blocks()))
+        self.assertTrue(repo.rebuild_blocked_reason("p1", [hl("完全不同的一句")]))
+        self.assertIsNone(
+            repo.rebuild_blocked_reason("p1", [hl("完全不同的一句")], allow_removal=True))
+        self.assertTrue(repo.replace_book_highlights("p1", [hl("完全不同的一句")]))
+        self.assertIsNone(
+            repo.replace_book_highlights("p1", [hl("完全不同的一句")], allow_removal=True))
 
     def test_reads_blocks_below_sync_toggles_only(self):
         blocks = {

@@ -56,27 +56,28 @@ class DryRunNotionRepository(NotionRepository):
         )
 
     def replace_book_highlights(self, page_id: str, highlights: List[Highlight],
-                                finished: bool = False) -> bool:
-        reason = self.rebuild_blocked_reason(page_id, highlights)
+                                finished: bool = False,
+                                allow_removal: bool = False) -> Optional[str]:
+        reason = self.rebuild_blocked_reason(page_id, highlights, allow_removal)
         if reason:
-            logger.warning(f"{_PREFIX} 將跳過重建 page {page_id}：{reason}")
-            return False
+            logger.info(f"{_PREFIX} 將跳過重建 page {page_id}：{reason}")
+            return reason
         chapters = chapter_tree(highlights)
         logger.info(
             f"{_PREFIX} 將刪除 page {page_id} 上同步產生的頂層 block，"
             f"並以兩層 toggle 版面重建 {len(highlights)} 個劃線"
             f"（{len(chapters)} 章）{_exported_note(finished)}"
         )
-        return True
+        return None
 
     def mark_exported(self, page_id: str) -> None:
         logger.info(f"{_PREFIX} 將勾選 Exported (page {page_id})")
 
-    def rebuild_blocked_reason(self, page_id: str,
-                               highlights: List[Highlight]) -> Optional[str]:
+    def rebuild_blocked_reason(self, page_id: str, highlights: List[Highlight],
+                               allow_removal: bool = False) -> Optional[str]:
         if page_id.startswith(DRY_RUN_PAGE_ID_PREFIX):
             return None
-        return self._inner.rebuild_blocked_reason(page_id, highlights)
+        return self._inner.rebuild_blocked_reason(page_id, highlights, allow_removal)
 
     def has_newer_reading_progress(self, page_id: str, book: Book) -> bool:
         if page_id.startswith(DRY_RUN_PAGE_ID_PREFIX):

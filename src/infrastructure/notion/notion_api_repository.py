@@ -10,7 +10,12 @@ from ...domain.entities.book import Book
 from ...domain.entities.highlight import Highlight
 from ...domain.entities.highlight_page import HighlightPage, PageBlock
 from ...domain.repositories.notion_repository import NotionRepository
-from ...domain.services.highlight_sync_rules import RebuildPlan, plan_rebuild, uploadable_count
+from ...domain.services.highlight_sync_rules import (
+    REBUILD_IN_PROGRESS,
+    RebuildPlan,
+    plan_rebuild,
+    uploadable_count,
+)
 from ...domain.services.reading_progress_rules import is_older_reading_record
 from ..external.cover_fetcher import CoverFinder, is_kobo_cdn_visual, is_legacy_openlibrary_url
 from .cover_uploader import CoverUploader, file_upload_ref
@@ -34,8 +39,7 @@ _MAX_BLOCKS_PER_REQUEST = 100
 
 _TITLE_PROPERTY = "Title"
 _EXPORTED_PROPERTY = "Exported"
-# 上次完整上傳的劃線數：和 Kobo 比對後決定要不要重建。重建前先清空、全部上傳完才寫回，
-# 所以中途斷掉會停在空白，下次同步就會再重建。
+# 上次完整上傳的劃線數：和 Kobo 比對後決定要不要重建。重建期間是 REBUILD_IN_PROGRESS。
 _SYNCED_COUNT_PROPERTY = "已同步劃線數"
 
 # 來自 Kobo 閱讀紀錄的欄位：書庫比 Notion 舊時整組不寫，其他欄位（作者、ISBN…）照常更新。
@@ -117,13 +121,9 @@ class NotionApiRepository(NotionRepository):
             return None
         if len(candidates) > 1:
             logger.warning(f"標題 '{title}' 有 {len(candidates)} 個劃線頁，採用有同步紀錄的那個")
-        chosen = min(candidates, key=_page_preference)
         # 查詢結果會延遲約 2 分鐘；劃線數與勾選狀態以直接讀頁為準
-        page = retry_with_backoff(
-            lambda: self._client.pages.retrieve(chosen["id"]),
-            self._rate_limiter,
-        ) or {}
-        return HighlightPage(chosen["id"], _is_exported(page), _synced_count(page))
+        page = min((self._retrieve_page(c["id"]) for c in candidates), key=_page_preference)
+        return HighlightPage(page["id"], _is_exported(page), _synced_count(page))
 
     def create_book_entry(self, title: str) -> Optional[str]:
         return self._create_and_return_page_id(title)
@@ -158,13 +158,13 @@ class NotionApiRepository(NotionRepository):
         self._update_page(page_id, state)
 
     def replace_book_highlights(self, page_id: str, highlights: List[Highlight],
-                                finished: bool = False) -> bool:
-        """刪除同步產生的區塊後重新上傳；會刪到使用者內容時整頁不動，回傳 False。"""
-        plan = self._plan_rebuild(page_id, highlights)
+                                finished: bool = False,
+                                allow_removal: bool = False) -> Optional[str]:
+        """刪除同步產生的區塊後重新上傳。不能刪的時候整頁不動，回傳原因。"""
+        plan = self._plan_rebuild(page_id, highlights, allow_removal)
         if plan.blocked_reason:
-            logger.warning(f"跳過重建 page {page_id}：{plan.blocked_reason}")
-            return False
-        self._update_page(page_id, {_SYNCED_COUNT_PROPERTY: {"number": None}})
+            return plan.blocked_reason
+        self._update_page(page_id, {_SYNCED_COUNT_PROPERTY: {"number": REBUILD_IN_PROGRESS}})
         for block_id in plan.delete_ids:
             retry_with_backoff(
                 lambda b=block_id: self._client.blocks.delete(block_id=b),
@@ -172,14 +172,14 @@ class NotionApiRepository(NotionRepository):
             )
         logger.info(f"重建 page {page_id}: 已刪除 {len(plan.delete_ids)} 個同步產生的 block")
         self.sync_book_highlights(page_id, highlights, finished)
-        return True
+        return None
 
     def mark_exported(self, page_id: str) -> None:
         self._update_page(page_id, {_EXPORTED_PROPERTY: {"checkbox": True}})
 
-    def rebuild_blocked_reason(self, page_id: str,
-                               highlights: List[Highlight]) -> Optional[str]:
-        return self._plan_rebuild(page_id, highlights).blocked_reason
+    def rebuild_blocked_reason(self, page_id: str, highlights: List[Highlight],
+                               allow_removal: bool = False) -> Optional[str]:
+        return self._plan_rebuild(page_id, highlights, allow_removal).blocked_reason
 
     def update_book_metadata(self, page_id: str, book: Book) -> None:
         properties = self._build_properties(book)
@@ -259,6 +259,7 @@ class NotionApiRepository(NotionRepository):
                     },
                 ),
                 self._rate_limiter,
+                idempotent=False,
             )
             page_id = response.get("id")
             logger.info(f"新增書籍 '{title}' (page_id={page_id})")
@@ -343,6 +344,7 @@ class NotionApiRepository(NotionRepository):
                         block_id=page_id, children=b,
                     ),
                     self._rate_limiter,
+                    idempotent=False,
                 )
                 logger.info(f"成功上傳第 {batch_num} 批 ({len(batch)} blocks)")
             except APIResponseError as e:
@@ -364,6 +366,7 @@ class NotionApiRepository(NotionRepository):
                     block_id=parent_id, children=b,
                 ),
                 self._rate_limiter,
+                idempotent=False,
             )
             created.extend(response.get("results", []))
         return created
@@ -395,6 +398,7 @@ class NotionApiRepository(NotionRepository):
                     block_id=page_id, children=c,
                 ),
                 self._rate_limiter,
+                idempotent=False,
             )
 
     def _update_page(self, page_id: str, properties: Dict[str, Any]) -> None:
@@ -403,9 +407,14 @@ class NotionApiRepository(NotionRepository):
             self._rate_limiter,
         )
 
-    def _plan_rebuild(self, page_id: str, highlights: List[Highlight]) -> RebuildPlan:
+    def _retrieve_page(self, page_id: str) -> Dict[str, Any]:
+        return retry_with_backoff(
+            lambda: self._client.pages.retrieve(page_id), self._rate_limiter)
+
+    def _plan_rebuild(self, page_id: str, highlights: List[Highlight],
+                      allow_removal: bool) -> RebuildPlan:
         return plan_rebuild(
-            self._read_blocks(page_id), [h.text for h in highlights], PAGE_TITLE)
+            self._read_blocks(page_id), [h.text for h in highlights], PAGE_TITLE, allow_removal)
 
     def _read_blocks(self, parent_id: str) -> Tuple[PageBlock, ...]:
         """一層區塊，連同同步建立的區塊底下的每一層。使用者建立的區塊一律保留，不必往下讀。"""

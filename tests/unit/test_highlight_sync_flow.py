@@ -24,12 +24,13 @@ class _BookRepo:
 
 
 class _NotionRepo:
-    def __init__(self, pages=None, newer_on_notion=False, replace_result=True,
+    def __init__(self, pages=None, newer_on_notion=False, blocked_reason=None,
                  prepare_error=None, lookup_error_for=None):
         self.calls = []
         self._pages = pages or {}
         self._newer = newer_on_notion
-        self._replace_result = replace_result
+        self._blocked_reason = blocked_reason
+        self.allowed_removal = []
         self._prepare_error = prepare_error
         self._lookup_error_for = lookup_error_for
 
@@ -51,9 +52,11 @@ class _NotionRepo:
     def sync_book_highlights(self, page_id, highlights, finished=False):
         self.calls.append(("sync", page_id, len(highlights), finished))
 
-    def replace_book_highlights(self, page_id, highlights, finished=False):
+    def replace_book_highlights(self, page_id, highlights, finished=False,
+                                allow_removal=False):
         self.calls.append(("replace", page_id, len(highlights), finished))
-        return self._replace_result
+        self.allowed_removal.append(allow_removal)
+        return self._blocked_reason
 
     def mark_exported(self, page_id):
         self.calls.append(("mark", page_id))
@@ -106,6 +109,7 @@ class TestExistingPage(unittest.TestCase):
         repo = _NotionRepo({"書": HighlightPage("p1", True, 14)})
         _run(repo, 15, [_book(finished=True)])
         self.assertEqual(repo.highlight_writes(), [("replace", "p1", 15, True)])
+        self.assertEqual(repo.allowed_removal, [False])
 
     def test_page_without_a_recorded_count_is_rebuilt(self):
         repo = _NotionRepo({"書": HighlightPage("p1", False, None)})
@@ -116,6 +120,7 @@ class TestExistingPage(unittest.TestCase):
         repo = _NotionRepo({"書": HighlightPage("p1", False, 14)})
         _run(repo, 14, should_resync=lambda t: t == "書")
         self.assertEqual(repo.highlight_writes(), [("replace", "p1", 14, False)])
+        self.assertEqual(repo.allowed_removal, [True])
 
     def test_fewer_highlights_on_kobo_warns_instead_of_deleting(self):
         repo = _NotionRepo({"書": HighlightPage("p1", False, 14)})
@@ -142,13 +147,46 @@ class TestExistingPage(unittest.TestCase):
             self._assert_details_updated(repo)
 
     def test_skipped_rebuild_still_updates_metadata(self):
-        repo = _NotionRepo({"書": HighlightPage("p1", False, 14)}, replace_result=False)
-        with self.assertLogs(LOGGER, "WARNING") as logs:
-            result = _run(repo, 15, [_book(finished=True)])
-        self.assertIn("書", logs.output[0])  # repo 的警告只有頁面 id，這裡要看得出是哪本
+        repo = _NotionRepo({"書": HighlightPage("p1", False, 14)},
+                           blocked_reason="裡面有你的筆記")
+        result = _run(repo, 15, [_book(finished=True)])
         self.assertEqual(result.successful_syncs, 1)
         self.assertEqual(repo.highlight_writes(), [("replace", "p1", 15, True)])
         self._assert_details_updated(repo)
+
+    def test_every_skipped_book_is_listed_at_the_end(self):
+        """一行警告會淹沒在上千行紀錄裡；最後要一次列出哪些書沒更新、為什麼。"""
+        for repo, kobo_count, why in (
+            (_NotionRepo({"書": HighlightPage("p1", True, 14)},
+                         blocked_reason="裡面有你的筆記"), 15, "裡面有你的筆記"),
+            (_NotionRepo({"書": HighlightPage("p1", True, 14)}, newer_on_notion=True),
+             15, "比這份書庫新"),
+            (_NotionRepo({"書": HighlightPage("p1", True, 14)}), 13, "RESYNC_HIGHLIGHTS"),
+        ):
+            with self.assertLogs(LOGGER, "WARNING") as logs:
+                result = _run(repo, kobo_count)
+            self.assertEqual(len(result.skipped_highlights), 1)
+            self.assertIn("書", result.skipped_highlights[0])
+            self.assertIn(why, result.skipped_highlights[0])
+            self.assertIn(result.skipped_highlights[0], logs.output[-1])
+
+    def test_nothing_is_listed_when_nothing_was_skipped(self):
+        repo = _NotionRepo({"書": HighlightPage("p1", True, 14)})
+        self.assertEqual(_run(repo, 15).skipped_highlights, [])
+
+
+class TestSameTitledBooks(unittest.TestCase):
+    def test_books_sharing_a_page_title_are_not_touched(self):
+        """頁名只取冒號前：「系列:一」和「系列:二」會共用一頁，互相蓋掉劃線。"""
+        repo = _NotionRepo({"系列": HighlightPage("p1", True, 1)})
+        books = [_book("系列:一"), _book("系列:二"), _book("別的書")]
+        result = _run(repo, 3, books)
+        self.assertEqual(result.total_books, 3)
+        self.assertEqual(result.successful_syncs, 1)
+        self.assertEqual(result.failed_syncs, 2)
+        for title in ("系列:一", "系列:二"):
+            self.assertTrue(any(title in e for e in result.errors), title)
+        self.assertEqual({c[1] for c in repo.calls if c[0] == "find"}, {"別的書"})
 
 
 class TestNewPage(unittest.TestCase):
