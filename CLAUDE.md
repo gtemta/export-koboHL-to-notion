@@ -7,8 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ### Primary entry (clean architecture)
 - **Sync to Notion**: `python main.py`
 - **Rebuild existing pages**: `RESYNC_HIGHLIGHTS=書名子字串 python main.py`（或 `all`）—
-  已匯出書籍刪除同步產生的 block（heading_1/bullet/callout/divider）後以最新章節結構
-  重建；使用者手動加的內容（paragraph 等）保留。可先搭 `DRY_RUN=true` 預覽。
+  劃線數沒變也重建劃線頁（改了註記、刪了又加）。Kobo 有新劃線時平常的同步就會自動重建，不需要它。
+  有使用者內容、或書庫比 Notion 舊的書會跳過；規則見「Exported 與劃線重建」。可先搭 `DRY_RUN=true` 預覽。
 - **Complete Reading List pages**: `READING_LIST_PAGES=書名子字串 python main.py`（或 `all`）—
   只處理同步自動建立的 📚 Personal Reading List 頁：空白頁寫入「心得摘錄」六段版面、書封、
   本書卡片看板、書籍種類；只補空白的段落與屬性，重跑冪等。可先搭 `DRY_RUN=true` 預覽。
@@ -105,6 +105,8 @@ src/
 │   ├── entities/card_revision.py        — CardBlock / CardBody / Verdict / Candidate
 │   ├── entities/board_card.py           — BoardCard / CardUpdate / MapRun
 │   ├── services/reading_progress_rules.py — 本機閱讀紀錄是否比 Notion 舊（純函式）
+│   ├── entities/highlight_page.py       — HighlightPage / PageBlock（劃線頁現況）
+│   ├── services/highlight_sync_rules.py — 何時重建劃線頁、可以刪哪些區塊（純函式）
 │   ├── services/card_board_rules.py     — 閱讀順序、兩次回應取交集、只填空白的寫入計畫（純函式）
 │   └── services/card_revision_rules.py  — 讀懂卡片頁、版本指紋、組重審結果（純函式）
 ├── application/
@@ -403,16 +405,32 @@ to the generator, persists the batch via `CardStore`, then uploads through
 
 `main.py` → `Settings.from_env()` → `container.build_use_case(settings)` → `SyncBooksUseCase.execute()`.
 
-Inside the use case: for each book, check Notion → create if missing → fetch highlights (with sophisticated chapter extraction already done by the repo) → upload in batched blocks → update metadata → attach cover.
+Inside the use case: ensure the `已同步劃線數` column → for each book, read highlights (chapter extraction already done by the repo) → find its page by exact title → create and upload, or rebuild when Kobo has more highlights (see 「Exported 與劃線重建」) → cards → update metadata → attach cover.
 
 **劃線頁版面（v2, 2026-07-14）**：頁首「📌 劃線筆記」＋兩層巢狀 toggle——章
 （toggle heading_1）→ 小節（toggle heading_2）→ 劃線 `quote`；💭 註記 callout 是
 quote 的 child。純 block 建構在 `highlight_page_blocks.py`（rich_text >2000 字無損
 拆段、小節 >90 條拆「(續)」toggle、`chapter_tree` 依 `toc_chapter/toc_section` 分組），
 `NotionApiRepository.sync_book_highlights` 先 append 章 toggle 取 id、再對每章 append
-巢狀 children（以 toggle 為單位切批，不拆散單一 toggle）。RESYNC 刪除清單維持頂層
-heading_1/bullet/callout/divider——v2 的 quote/heading_2 巢狀在章 toggle 內隨父塊刪除，
-頂層 quote/heading_2 視為使用者內容（勿加入刪除清單）。
+巢狀 children（以 toggle 為單位切批，不拆散單一 toggle）。重建時刪哪些區塊見下一節。
+
+**Exported 與劃線重建（2027-01-02）**：設計見
+`docs/superpowers/specs/2027-01-02-exported-finished-rule-design.md`。
+
+- **`Exported`＝讀完過，且劃線已匯出**。程式只勾、不取消，使用者可以自己補勾。**不要再加會改 `Exported` 的 Notion
+  自動化**：以前有一條在沒讀完時取消勾選，舊程式看到沒勾就整份再附加一次，劃線因此重複。
+- **讀完過**（`Book.is_finished`）＝ `ReadStatus = 2`、有 `LastTimeFinishedReading`、或 `Event.EventType = 5`，任一即可。
+  **不看百分比**：重新打開讀完的書會從 1% 重來。EventType 5 沒有官方說明，是依日期吻合（29/32 本）推測的。
+- **要不要重建只看 `已同步劃線數`**（程式自動建立的數字欄），不看 `Exported`：Kobo 比較多、或欄位空白 → 整份重建；
+  相同 → 不動；Kobo 比較少 → 只記 WARNING，因為少掉的可能只剩 Notion 才有。重建前先清空這個數字，全部上傳完才
+  寫回，中途斷掉下次會再重建。**絕不附加**。
+- **重建只刪自己建立的**：最上層、由這個 integration 建立的 heading_1／bulleted_list_item／callout／divider，以及文字
+  等於劃線的 paragraph（舊版面的重複）。要刪的區塊裡有別人建立或編輯過的內容、或劃線是別的 integration 建的 →
+  整本跳過並記 WARNING。頂層 quote／heading_2／image 等一律保留，勿加入刪除清單。
+- **Notion 留言會隨重建消失**，integration 沒有讀留言的權限，偵測不到。
+- **認頁面要書名完全相同**，狀態以 `pages.retrieve` 為準（query 索引會延遲約 2 分鐘）。查詢失敗就讓那本書失敗，
+  不可當成「沒有這本書」而另建一頁。
+- `DRY_RUN=true` 會照樣讀區塊判斷，所以預覽看得到哪些書會重建、哪些會跳過。
 
 ### Legacy code (`legacy/`)
 
@@ -453,8 +471,8 @@ Run legacy via `python -m legacy.uploadToNotion` (the module adjusts `sys.path` 
   - `LOG_LEVEL`: default `INFO`
   - `DRY_RUN`: `true` = reads as normal, Notion writes logged only, card flow skipped (default `false`)
   - `RESYNC_HIGHLIGHTS`: empty = off; `all` or comma-separated title substrings —
-    matching already-exported books get their sync-generated blocks deleted and
-    highlights re-uploaded (user-added blocks preserved; page id/relations stable)
+    rebuild matching books even when the highlight count is unchanged (page id/relations stable;
+    skipped when it would delete user content or the local library is older than Notion)
   - `READING_LIST_PAGES`: empty = off; `all` or comma-separated title substrings — complete
     sync-created 📚 Personal Reading List pages (layout, cover, card board, 書籍種類; only
     empty parts are written). Needs `NOTION_BOOKS_DATABASE_ID`; board + 書籍種類 also need
@@ -479,7 +497,7 @@ Run legacy via `python -m legacy.uploadToNotion` (the module adjusts `sys.path` 
       (default `4`), `ZETTELKASTEN_REVIEW_MAX_REGEN` (default `1`)
     - Other Ollama vars (`OLLAMA_*`): see `.env.example`
 - **KoboReader.sqlite**: Copy from Kobo device to project root (or set `KOBO_DB_PATH`)
-- **Notion database** must have: Title (text), Exported (checkbox). Optional fields: Author, Publisher, Subtitle, Description, ISBN, SpendReadingTime, LastReadDate, LastFinishedReadTime, PercentageRead.
+- **Notion database** must have: Title (text), Exported (checkbox). `已同步劃線數` (number) is created automatically; an existing column of another type stops the run. Optional fields: Author, Publisher, Subtitle, Description, ISBN, SpendReadingTime, LastReadDate, LastFinishedReadTime, PercentageRead.
 - **Notion 卡片盒 database** (when cards enabled): 標題 (title) is required. The
   repository reads the DB schema first and **auto-creates** the missing optional
   column `來源劃線ID` + seeds missing `Tags` options on the first upload
@@ -499,7 +517,7 @@ Run legacy via `python -m legacy.uploadToNotion` (the module adjusts `sys.path` 
 - **Notion DB 三層關係**: 卡片盒 `來源` relation → 📚 Personal Reading List (Books
   DB, title 欄叫 `Name`)，Reading List 的 `Kobo EReader` relation → Kobo highlights
   DB。書不在 Reading List 時 repository **自動建頁**（Name=完整書名、Kobo EReader
-  relation、Status 依 Kobo 進度：≥99% → `🔖閱讀完畢`，否則 `📖 閱讀中`——注意
+  relation、Status 依是否讀完過（`Book.is_finished`）：`🔖閱讀完畢`，否則 `📖 閱讀中`——注意
   option 名稱須與 DB 完全一致，📖 後有空格）；名稱比對命中但 relation 空時會順手
   補上，讓下次反查直接命中。
 - **Tags 分類比對是 emoji-insensitive**：分類選項帶 emoji 前綴（`💞心理學`），但
@@ -557,10 +575,8 @@ Run legacy via `python -m legacy.uploadToNotion` (the module adjusts `sys.path` 
   （原文書名 `Subtitle`、書系 `Series`、Kobo 讀完時間、劃線 `DateCreated` 時間戳、Wishlist…）。
   更正：`Reviews` 表是**其他讀者**的商店書評，不是使用者自己的書評。使用者的 121 筆手寫
   `markup` 目前被 `_BOOKMARK_FILTER` 當空白排除，圖檔在裝置 `.kobo/markups/`（未驗證）。
-- **劃線頁重複上傳的競態（2026-10-01 真跑發現，既有問題）**：`check_book_exists` 靠
-  `databases.query`，其索引對 `Exported` checkbox 可延遲約 2 分鐘；新書匯出後 2 分鐘內再跑同步，
-  同一本書的劃線會被再上傳一次（實測《如何改變一個人》，已用 `RESYNC_HIGHLIGHTS` 修復）。
-  修法候選：query 回報「存在但未匯出」時，先 `pages.retrieve` 確認 `Exported` 再上傳。
+- ~~**劃線頁重複上傳的競態**~~：已解（2027-01-02）——不再依 `Exported` 附加，改依 `已同步劃線數` 重建，狀態直接讀頁。
+  仍存在：新頁建立後幾秒內再跑一次，query 可能還找不到它而多建一頁。
 - **Reading List 相關重複碼**（M1 刻意保留）：文字核心正規化 helper 三份、Notion 分頁迴圈 3–4 份
   （`list_blocks`、`_query_all`、`_cards_linked_to` 等）、`_RICH_TEXT_LIMIT` 定義三次。
 - **卡片流程的書名比對沒有「別本書」防護**：`ReadingListRepository.resolve_or_create` 的書名
