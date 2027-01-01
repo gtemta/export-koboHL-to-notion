@@ -24,6 +24,20 @@ _TRANSIENT_NETWORK_ERRORS = (
     RequestTimeoutError,       # notion_client 自己包的 timeout
 )
 
+_RETRYABLE_STATUSES = {
+    404: "資料來源暫時無法解析",
+    409: "衝突",
+    429: "限流",
+}
+
+
+def _retry_after_seconds(error: APIResponseError) -> float:
+    """Seconds Notion asks us to wait on a 429; 0 when absent or unreadable."""
+    try:
+        return float(error.headers.get("Retry-After", 0))
+    except ValueError:
+        return 0.0
+
 
 def retry_with_backoff(
     fn: Callable[[], T],
@@ -49,21 +63,16 @@ def retry_with_backoff(
                 logger.error(f"網路錯誤，重試 {max_retries} 次仍失敗: {e}")
                 raise
         except APIResponseError as e:
-            err = str(e)
-            if "429" in err:
-                wait = delay * 2
-                logger.warning(f"Rate limit (429) hit, 等待 {wait}s")
-                time.sleep(wait)
-                delay *= 2
-            elif "409" in err and attempt < max_retries - 1:
-                logger.warning(f"409 衝突，第 {attempt + 1} 次重試，等待 {delay}s")
-                time.sleep(delay)
-                delay *= 2
-            elif "404" in err and attempt < max_retries - 1:
-                logger.warning(f"Notion 404 (資料來源暫時無法解析)，第 {attempt + 1} 次重試，等待 {delay}s")
-                time.sleep(delay)
-                delay *= 2
-            else:
-                logger.error(f"Notion API 錯誤 ({attempt + 1}/{max_retries}): {err}")
+            # 看 e.status，不要在訊息裡找數字：Notion 的訊息不含狀態碼（限流是
+            # "You have been rate limited…"），而訊息裡的頁面 ID 可能剛好含 "429"。
+            if e.status not in _RETRYABLE_STATUSES or attempt == max_retries - 1:
+                logger.error(f"Notion API 錯誤 {e.status} ({attempt + 1}/{max_retries}): {e}")
                 raise
+            wait = max(delay * 2, _retry_after_seconds(e)) if e.status == 429 else delay
+            logger.warning(
+                f"Notion {e.status}（{_RETRYABLE_STATUSES[e.status]}），"
+                f"第 {attempt + 1} 次重試，等待 {wait}s"
+            )
+            time.sleep(wait)
+            delay *= 2
     raise RuntimeError(f"重試 {max_retries} 次仍失敗")
