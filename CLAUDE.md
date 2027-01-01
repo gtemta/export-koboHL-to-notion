@@ -104,6 +104,7 @@ src/
 │   ├── services/infographic_rules.py    — 模型原始 JSON → 可信規格／全書地圖（純函式）
 │   ├── entities/card_revision.py        — CardBlock / CardBody / Verdict / Candidate
 │   ├── entities/board_card.py           — BoardCard / CardUpdate / MapRun
+│   ├── services/reading_progress_rules.py — 本機閱讀紀錄是否比 Notion 舊（純函式）
 │   ├── services/card_board_rules.py     — 閱讀順序、兩次回應取交集、只填空白的寫入計畫（純函式）
 │   └── services/card_revision_rules.py  — 讀懂卡片頁、版本指紋、組重審結果（純函式）
 ├── application/
@@ -358,6 +359,8 @@ to the generator, persists the batch via `CardStore`, then uploads through
   另一邊讀不到。要重跑一本書，先把那本書的 `角色`、`閱讀順序` 清空。
 - **閱讀順序來自 `KoboReader.sqlite`**（以 `來源劃線ID` 查位置）：查不到的卡排最後並記 WARNING，
   所以書庫要夠新，否則新書的順序會錯。
+- **🗑️淘汰 的卡不進看板**：不送模型、不填角色，view 也篩掉；書籍種類投票與重審的同書脈絡同樣不算它。查重
+  （`_existing_source_ids`）**必須**仍看得到它，否則會再產出同一張卡。《主控力》的看板建於加篩選之前，沒有這個條件。
 - **手動建立的書頁只補卡片欄位**，不動看板；「筆記圖」段有使用者內容時也不動。
 - **Views API 的坑**：`group_by`／`configuration.properties` 只收欄位 id，且要用 API 回傳的編碼原樣（給名稱
   回 400）；`filter`／`sorts` 收欄位名。資料庫至少要有一個 view，所以先加看板再刪 gallery。看板欄的左右
@@ -528,13 +531,16 @@ Run legacy via `python -m legacy.uploadToNotion` (the module adjusts `sys.path` 
 - Retry: 404/409/429 get exponential backoff in `retry_with_backoff` (429 also honours `Retry-After`). Other Notion errors bubble up.
   判斷一律看 `e.status`，**不可在訊息裡找數字**：Notion 的訊息不含狀態碼，2027-01-01 前因此從未真的重試過限流。
 - 限速器只管單一 process：**不要同時跑兩支會讀寫 Notion 的工具**，合計會超過約 3 req/s 而被限流。
+- 閱讀進度不倒退：`update_book_metadata` 先比 Notion 的 `LastReadDate`，本機書庫較舊（或讀不到頁面）就不寫
+  `PercentageRead`／`LastReadDate`／`LastFinishedReadTime`／`SpendReadingTime`，其他欄位照常更新並記 WARNING
+  （`reading_progress_rules.py`）。兩台電腦各有一份 `KoboReader.sqlite` 時靠這個防呆。
 - Failure isolation: per-book failures are caught in the use case and recorded in `SyncResult.errors`; sync continues.
 
 ### Known Cleanup Debt
 
 - **卡片流程先跑模型才查重**：`ENABLE_ZETTELKASTEN_CARDS=true` 時，每次同步每本已匯出的書都會先跑完整輪產卡與
   審核（`generate_book_cards_use_case.py`），上傳時才用 `來源劃線ID` 丟掉已有的卡。卡片不會重複，但模型時間白花。
-- **🗑️淘汰 的卡仍算在書裡**：看板、全書地圖、書籍種類、重審的同書脈絡都還沒排除它們。
+- **🗑️淘汰 的卡仍會進概念圖卡的全書地圖**：那份地圖讀本地 `cards_output/*.json`，看不到 Notion 的狀態。
 - `tests/` still has overlapping `test_chapter_extraction.py` at root-level and in `tests/unit/` (both green and importing `src.*` since d998391) — merge into one. `tests/integration/` is empty.
 - `analysis/` contains one-shot debug scripts; candidates for deletion. (Excluded from ruff along with `legacy/`.)
 - `docs/` is full of past refactor plans (REFACTOR_PLAN.md etc.) that could be archived.
@@ -551,10 +557,6 @@ Run legacy via `python -m legacy.uploadToNotion` (the module adjusts `sys.path` 
   （原文書名 `Subtitle`、書系 `Series`、Kobo 讀完時間、劃線 `DateCreated` 時間戳、Wishlist…）。
   更正：`Reviews` 表是**其他讀者**的商店書評，不是使用者自己的書評。使用者的 121 筆手寫
   `markup` 目前被 `_BOOKMARK_FILTER` 當空白排除，圖檔在裝置 `.kobo/markups/`（未驗證）。
-- **舊書庫會蓋掉較新的閱讀進度（2027-01-01 發現，既有問題）**：`update_book_metadata` 每次同步都無條件
-  寫回 `PercentageRead`／`LastReadDate`，不比新舊。多台電腦各有一份 `KoboReader.sqlite` 時，在書庫較舊的
-  那台跑 `main.py` 會把已讀完的書改回 0%。**正式執行前先換成最新的 `KoboReader.sqlite`**。
-  修法候選：Notion 的 `LastReadDate` 比本地新時跳過該本的進度欄位。
 - **劃線頁重複上傳的競態（2026-10-01 真跑發現，既有問題）**：`check_book_exists` 靠
   `databases.query`，其索引對 `Exported` checkbox 可延遲約 2 分鐘；新書匯出後 2 分鐘內再跑同步，
   同一本書的劃線會被再上傳一次（實測《如何改變一個人》，已用 `RESYNC_HIGHLIGHTS` 修復）。
