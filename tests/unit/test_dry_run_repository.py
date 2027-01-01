@@ -2,25 +2,25 @@
 import unittest
 from types import SimpleNamespace
 
+from src.domain.entities.highlight_page import HighlightPage
 from src.infrastructure.notion.dry_run_notion_repository import DryRunNotionRepository
 
 
 class FakeNotionRepository:
-    """記錄呼叫的假 repo：查詢永遠找不到，寫入呼叫都留下足跡。"""
+    """記錄呼叫的假 repo：寫入呼叫都留下足跡。"""
 
     def __init__(self):
         self.write_calls = []
         self.reason_lookups = []
         self.blocked_reason = None
-
-    def check_book_exists(self, title, is_exported=True):
-        return {"is_target_valid": False, "pageId": None}
+        self.page = HighlightPage("page-1", True, 3)
+        self.newer = False
 
     def prepare_highlight_sync(self):
         self.write_calls.append(("prepare",))
 
     def find_highlight_page(self, title):
-        return None
+        return self.page
 
     def create_book_entry(self, title):
         self.write_calls.append(("create", title))
@@ -41,7 +41,7 @@ class FakeNotionRepository:
         return self.blocked_reason
 
     def has_newer_reading_progress(self, page_id, book):
-        return False
+        return self.newer
 
     def update_book_metadata(self, page_id, book):
         self.write_calls.append(("metadata", page_id))
@@ -95,21 +95,11 @@ class TestDryRunNotionRepository(unittest.TestCase):
             for line in logs.output:
                 self.assertEqual("勾選 Exported" in line, finished)
 
-    def test_created_book_gets_fake_page_id_on_requery(self):
-        self.assertTrue(self.repo.create_book_entry("測試書"))
-        result = self.repo.check_book_exists("測試書", is_exported=False)
-        self.assertTrue(result["is_target_valid"])
-        self.assertTrue(result["pageId"].startswith("dry-run-page-"))
-
-    def test_fake_page_id_not_returned_for_exported_query(self):
-        self.repo.create_book_entry("測試書")
-        result = self.repo.check_book_exists("測試書", is_exported=True)
-        self.assertFalse(result["is_target_valid"])
-
-    def test_unknown_book_delegates_inner_result(self):
-        result = self.repo.check_book_exists("沒建立過的書", is_exported=False)
-        self.assertFalse(result["is_target_valid"])
-        self.assertIsNone(result["pageId"])
+    def test_lookups_are_delegated(self):
+        """預覽要和正式執行做同樣的判斷，否則會把該跳過的書報成要重建。"""
+        self.assertEqual(self.repo.find_highlight_page("測試書"), self.inner.page)
+        self.inner.newer = True
+        self.assertTrue(self.repo.has_newer_reading_progress("page-1", object()))
 
 
 if __name__ == "__main__":

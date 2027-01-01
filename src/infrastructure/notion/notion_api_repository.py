@@ -83,30 +83,6 @@ class NotionApiRepository(NotionRepository):
 
     # ----- NotionRepository interface -----
 
-    def check_book_exists(self, title: str, is_exported: bool = True) -> Dict[str, Any]:
-        try:
-            target = retry_with_backoff(
-                lambda: self._client.databases.query(
-                    database_id=self._database_id,
-                    filter={
-                        "and": [
-                            {"property": "Title", "rich_text": {"contains": title}},
-                            {"property": "Exported", "checkbox": {"equals": is_exported}},
-                        ],
-                    },
-                ),
-                self._rate_limiter,
-            )
-            results = (target or {}).get("results", [])
-            if not results:
-                return {"is_target_valid": False, "pageId": None}
-            if len(results) > 1:
-                logger.warning(f"標題 '{title}' 有多筆結果,採用第一筆")
-            return {"is_target_valid": True, "pageId": results[0].get("id")}
-        except Exception as e:
-            logger.error(f"check_book_exists('{title}') 失敗: {e}", exc_info=True)
-            return {"is_target_valid": False, "pageId": None}
-
     def prepare_highlight_sync(self) -> None:
         schema = (retry_with_backoff(
             lambda: self._client.databases.retrieve(database_id=self._database_id),

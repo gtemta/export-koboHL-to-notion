@@ -66,7 +66,7 @@ def build_use_case(settings: Settings) -> SyncBooksUseCase:
     if settings.resync_highlights:
         logger.warning(
             f"RESYNC_HIGHLIGHTS 啟用：{settings.resync_highlights} — "
-            "符合的已匯出書籍會重建劃線內容"
+            "符合的書會重建劃線內容（有使用者內容或書庫較舊時跳過）"
         )
     page_use_case = _build_page_use_case(settings, reading_list, cover_uploader, books_limiter)
     return SyncBooksUseCase(

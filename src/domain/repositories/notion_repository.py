@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 from ..entities.book import Book
 from ..entities.highlight import Highlight
@@ -8,11 +8,6 @@ from ..entities.highlight_page import HighlightPage
 
 class NotionRepository(ABC):
     """Notion 資料庫接口"""
-    
-    @abstractmethod
-    def check_book_exists(self, title: str, is_exported: bool = True) -> Dict[str, Any]:
-        """檢查書籍是否存在於Notion資料庫"""
-        pass
     
     @abstractmethod
     def find_highlight_page(self, title: str) -> Optional[HighlightPage]:

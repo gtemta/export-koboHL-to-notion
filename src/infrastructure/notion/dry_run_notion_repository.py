@@ -6,7 +6,7 @@ DRY_RUN=true 時包住真正的 NotionApiRepository：讀取操作照常委派�
 """
 import logging
 import threading
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 from ...domain.entities.book import Book
 from ...domain.entities.highlight import Highlight
@@ -31,19 +31,8 @@ class DryRunNotionRepository(NotionRepository):
 
     def __init__(self, inner: NotionRepository):
         self._inner = inner
-        self._created: Dict[str, str] = {}
+        self._created_count = 0
         self._lock = threading.Lock()
-
-    def check_book_exists(self, title: str, is_exported: bool = True) -> Dict[str, Any]:
-        result = self._inner.check_book_exists(title, is_exported)
-        if result.get("is_target_valid"):
-            return result
-        # 本輪 dry-run「建立」過的書，回傳假 page_id 讓流程繼續
-        with self._lock:
-            fake_id = self._created.get(title)
-        if fake_id and not is_exported:
-            return {"is_target_valid": True, "pageId": fake_id}
-        return result
 
     def prepare_highlight_sync(self) -> None:
         logger.info(f"{_PREFIX} 劃線資料庫若缺少記錄劃線數的欄位，正式執行時會建立")
@@ -53,8 +42,8 @@ class DryRunNotionRepository(NotionRepository):
 
     def create_book_entry(self, title: str) -> Optional[str]:
         with self._lock:
-            fake_id = f"{DRY_RUN_PAGE_ID_PREFIX}{len(self._created) + 1}"
-            self._created[title] = fake_id
+            self._created_count += 1
+            fake_id = f"{DRY_RUN_PAGE_ID_PREFIX}{self._created_count}"
         logger.info(f"{_PREFIX} 將建立書籍 '{title}' (模擬 page_id={fake_id})")
         return fake_id
 
@@ -89,10 +78,14 @@ class DryRunNotionRepository(NotionRepository):
             return None
         return self._inner.rebuild_blocked_reason(page_id, highlights)
 
+    def has_newer_reading_progress(self, page_id: str, book: Book) -> bool:
+        if page_id.startswith(DRY_RUN_PAGE_ID_PREFIX):
+            return False
+        return self._inner.has_newer_reading_progress(page_id, book)
+
     def update_book_metadata(self, page_id: str, book: Book) -> None:
         kept = ""
-        if not page_id.startswith(DRY_RUN_PAGE_ID_PREFIX) \
-                and self._inner.has_newer_reading_progress(page_id, book):
+        if self.has_newer_reading_progress(page_id, book):
             kept = "（保留 Notion 較新的閱讀進度）"
         logger.info(f"{_PREFIX} 將更新 '{book.title}' 的元數據{kept} (page {page_id})")
 
