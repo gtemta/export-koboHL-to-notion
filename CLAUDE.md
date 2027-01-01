@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   重建；使用者手動加的內容（paragraph 等）保留。可先搭 `DRY_RUN=true` 預覽。
 - **Complete Reading List pages**: `READING_LIST_PAGES=書名子字串 python main.py`（或 `all`）—
   只處理同步自動建立的 📚 Personal Reading List 頁：空白頁寫入「心得摘錄」六段版面、書封、
-  本書卡片 gallery、書籍種類；只補空白的段落與屬性，重跑冪等。可先搭 `DRY_RUN=true` 預覽。
+  本書卡片看板、書籍種類；只補空白的段落與屬性，重跑冪等。可先搭 `DRY_RUN=true` 預覽。
 
 ### Legacy / specialized entries
 - **Zettelkasten flow**: `python -m legacy.uploadToNotion`
@@ -43,6 +43,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   哪些卡）／不帶則產出。處理卡片盒裡**勾選「做圖」**的卡，每張產一個 HTML 到
   `infographics_out/<書名>/<卡片標題>.html`，再用 Figma `html.to.design` 外掛匯入成可編輯
   圖層；詳見「卡片概念圖卡」。已產生過的卡略過，`--force` 重做。需要地端 Ollama。
+- **Card role board**: `python tools/build_card_board.py --dry-run`（列出每本書會怎樣）／不帶則執行；
+  `--book 書名子字串` 只處理部分書。為卡片盒補 `角色`／`閱讀順序`／`相關卡片`，並把同步建立的書頁
+  「筆記圖」換成依角色分欄的看板。只填空白、重跑冪等；詳見「卡片角色看板」。需要地端 Ollama（12B）。
+- **Remove 📖 callouts**: `python tools/remove_card_chapter_callouts.py --dry-run`（列出會刪哪些）／
+  不帶則刪除。清掉既有卡片的「📖 章名＋進度」那行；底下有子內容的（使用者加過東西）不列也不刪。
 - **Card revision**: `python tools/revise_cards.py --dry-run`（只列出每張卡會怎樣）／不帶則執行。
   處理卡片盒裡 `加工狀態` 標 **🔧待修正** 的卡：審核目前版本，內文有「待修正的點」就再重產候選版，
   結果寫到頁尾、**內文不動**；詳見「卡片重審」。需要地端 Ollama。
@@ -98,12 +103,15 @@ src/
 │   ├── entities/infographic_spec.py     — InfographicSpec / Node / Neighbor / MapEntry / MarkedCard
 │   ├── services/infographic_rules.py    — 模型原始 JSON → 可信規格／全書地圖（純函式）
 │   ├── entities/card_revision.py        — CardBlock / CardBody / Verdict / Candidate
+│   ├── entities/board_card.py           — BoardCard / CardUpdate / MapRun
+│   ├── services/card_board_rules.py     — 閱讀順序、兩次回應取交集、只填空白的寫入計畫（純函式）
 │   └── services/card_revision_rules.py  — 讀懂卡片頁、版本指紋、組重審結果（純函式）
 ├── application/
 │   ├── use_cases/sync_books_use_case.py — SyncBooksUseCase.execute()
 │   ├── use_cases/generate_book_cards_use_case.py — Zettelkasten card post-sync step
 │   ├── use_cases/complete_reading_list_page_use_case.py — Reading List 書頁補完（M1）
 │   ├── use_cases/make_card_infographic_use_case.py — 勾選的卡 → 概念圖卡 HTML
+│   ├── use_cases/build_card_board_use_case.py — 卡片角色看板（手動工具，不接進 main.py）
 │   ├── use_cases/revise_cards_use_case.py — 標 🔧待修正 的卡 → 重審結果寫到頁尾
 │   └── dtos/sync_result.py
 └── infrastructure/                      — Adapters for external systems
@@ -114,6 +122,7 @@ src/
     │   ├── highlight_organizer.py       — progress-based grouping (fallback only)
     │   ├── card_store.py                — local JSON persistence / resume for cards；
     │   │                                  `saved_cards()`/`find_by_source_id()` 唯讀查找（含已上傳批次）
+    │   ├── kobo_book_positions.py       — 來源劃線ID → 書中位置（spine, ChapterProgress）
     │   └── book_map_store.py            — 全書概念地圖快取（cards_output/maps/）
     ├── infographic/                     — 概念圖卡：spec_generator（Ollama）、html_renderer、
     │                                      icon_library＋icons/（Lucide，固定版本）、llm_json
@@ -125,7 +134,7 @@ src/
     │   │                                     刻意不寫任何審核痕跡，見「卡片審核閘門」)
     │   ├── reading_list_repository.py   — Books DB：來源解析／自動建頁＋書頁讀寫
     │   ├── reading_list_page_blocks.py  — pure block builders: Reading List 書頁六段版面、段落定位
-    │   ├── notion_views_client.py       — 唯一使用新版 API（2026-03-11）：建卡片 gallery
+    │   ├── notion_views_client.py       — 唯一使用新版 API（2026-03-11）：建卡片看板、換掉舊 gallery
     │   ├── dry_run_reading_list_repository.py — 書頁補完的 DRY_RUN decorator
     │   ├── cover_uploader.py            — CoverUploader：書封上傳到 Notion（File Upload API）
     │   ├── text_utils.py                — clean_html
@@ -229,8 +238,8 @@ to the generator, persists the batch via `CardStore`, then uploads through
   False**（legacy 入口走保守路線）。污染唯一來源是
   `chapter_title_heuristics.extract_real_chapter_title()`——它拿劃線正文猜章名、容忍到
   150 字；該檔案刻意未收緊，收緊它會連帶改變無 TOC 書籍的劃線頁分章。
-- 章名被清成空字串時，📖 callout 仍會保留閱讀進度（守門條件是
-  `chapter_reference or chapter_progress`）——進度是 Kobo 硬數據，不受章名判定連坐。
+- **新卡不再寫 📖 那行（2026-11-03）**：章名＋進度對讀者沒有用處，閱讀順序改由 `閱讀順序` 欄表達。
+  既有卡片的 📖 由 `tools/remove_card_chapter_callouts.py` 清除。消毒過的章名仍留在 `cards_output/*.json`。
 
 ### Reading List 書頁補完（2026-09-29，M1）
 
@@ -248,8 +257,8 @@ to the generator, persists the batch via `CardStore`, then uploads through
   （只對 `READING_LIST_PAGES` 命中的書）。刻意不並行：M2 會用地端 LLM。單本失敗只記進錯誤清單，
   不影響 exit code。
 - **版面**：六段 `heading_2`（書籍資料／筆記圖／概要／實際執行／心得／金句摘錄）一次寫入；
-  卡片 gallery 用 Views API 的 `create_database.position = after_block` 插在「筆記圖」標題後。
-  gallery 建失敗時段落留白，下次同步自動重試（不改放靜態清單——那會讓段落變非空白、永遠升級不了）。
+  本書卡片用 Views API 的 `create_database.position = after_block` 插在「筆記圖」標題後；M1 時是
+  gallery，2026-11 起改為依角色分欄的看板（見「卡片角色看板」）。建失敗時段落留白，下次同步自動重試（不改放靜態清單——那會讓段落變非空白、永遠升級不了）。
 - **新版 API 只在一個檔案**：`notion_views_client.py` 固定 Notion-Version `2026-03-11` 並走
   `Client.request()`；notion-client 2.2.1 的 `pages.create`／`pages.update` 會靜默丟掉不認得的參數。
 - **書封**：`CoverFinder` 依序試 Kobo 圖床（`content.ImageId` → `cdn.kobo.com/book-images/…`，
@@ -317,8 +326,9 @@ to the generator, persists the batch via `CardStore`, then uploads through
   並替 `CON`／`NUL`／`COM1`／`CON.txt` 這類 Windows 保留名加底線。同書內「slug 會撞名」的卡
   （標題相同、`a/b` 與 `a:b`、只差大小寫）一律加上來源劃線ID後綴；判斷依據是整本書的卡而非
   這次勾選的卡，所以同一張卡跨次執行檔名不變。
-- **全書地圖格式不對 ≠ 成功**：`normalize_book_map` 一張卡都沒定位到時回傳 None（合法 JSON 但
-  形狀不對是小模型最常見的失敗）。否則「全部案例、沒有前後關係」的地圖會被快取，永久壓平整本書。
+- **全書地圖格式不對 ≠ 成功**：`normalize_book_map` 定位到的卡不到八成（`MIN_MAP_COVERAGE`）就回傳
+  None（合法 JSON 但形狀不對是小模型最常見的失敗）。否則「全部案例、沒有前後關係」的地圖會被快取，
+  永久壓平整本書。模型寫的「支撐」視為「支柱」。
 - **手動改壞的 JSON 只害到自己**：`saved_cards()` 對整檔與單張卡各自略過並記 warning；
   `RecursionError`（深層巢狀）在 `saved_cards`／`BookMapStore.load`／`parse_json_object` 都有接，
   後者另限制最多嘗試 50 個 `{`，避免失控回應造成二次方時間。
@@ -329,6 +339,33 @@ to the generator, persists the batch via `CardStore`, then uploads through
 - **尚未驗證**：Figma 匯入實測只做過手寫的 flow 版 HTML；`contrast`／`cause`／`hierarchy`／`cycle`
   四種版面匯入後的圖層品質還沒看過。本機沒有 `cards_output/`，真實卡片的端到端沒跑過（只用合成卡片
   ＋真 Ollama 驗證過流程與版面截圖）。
+
+### 卡片角色看板（2026-11-03）
+
+設計：`docs/superpowers/specs/2026-11-03-card-role-board-design.md`；API 實測結果在同名計畫的「實測結果」。
+
+目標：書頁的「筆記圖」一眼看出哪些卡是主軸、哪些是支撐，依書中順序讀，相關的卡互相連得到。
+
+- **三個欄位**：`角色`（select：主軸／支柱／案例）、`閱讀順序`（number，10、20、30…，留空隙方便手動插隊）、
+  `相關卡片`（self relation）。由 `ensure_card_board_columns()` 建立，刻意不放進一般同步的 `_ensure_schema`。
+- **手動工具，不接進 `main.py`**：新書的卡上傳後要自己跑一次 `tools/build_card_board.py`。同步時的書頁補完
+  只負責在空白的「筆記圖」放上看板（此時卡片還沒有角色）；舊 gallery 由這支工具換掉。
+- **每本書問模型兩次，連結只取交集**：一次照書中順序、一次用 sha1 固定種子洗牌。單次回應的連結很多是清單
+  順序帶出來的（《主控力》18 張卡：17 條與 12 條，共同的只有 5 條）。兩次角色不同時取較低的
+  （主軸 > 支柱 > 案例）。每次詢問最多試 2 次，仍失敗就整本書不寫、也不動書頁。
+- **只填空白**：以 `角色` 空白代表新卡。每張卡都有角色的書不寫任何卡片欄位（空白的 `閱讀順序` 也不補，可能是
+  使用者故意清的），但看板照樣檢查。連結只在至少一端是新卡時加，兩端都寫——單向 relation 只寫一邊時，
+  另一邊讀不到。要重跑一本書，先把那本書的 `角色`、`閱讀順序` 清空。
+- **閱讀順序來自 `KoboReader.sqlite`**（以 `來源劃線ID` 查位置）：查不到的卡排最後並記 WARNING，
+  所以書庫要夠新，否則新書的順序會錯。
+- **手動建立的書頁只補卡片欄位**，不動看板；「筆記圖」段有使用者內容時也不動。
+- **Views API 的坑**：`group_by`／`configuration.properties` 只收欄位 id，且要用 API 回傳的編碼原樣（給名稱
+  回 400）；`filter`／`sorts` 收欄位名。資料庫至少要有一個 view，所以先加看板再刪 gallery。看板欄的左右
+  順序 API 讀不到，只能目視。
+- **模型**：`OLLAMA_CARD_MAP_MODEL`（預設 `gemma4:12b`，刻意不退回 `OLLAMA_MODEL`）、
+  `OLLAMA_CARD_MAP_TIMEOUT_SECONDS`（預設 600）。
+- **驗證狀態（2027-01-01）**：《主控力》真跑過，18 張都有角色與順序，工具寫的 6 條連結兩端都在。
+  〈危機處理應對〉→〈50%法則〉是 API 實測留下的單向測試連結，不是工具寫的。其餘 41 本還沒跑。
 
 ### 卡片重審（2026-11-06）
 
@@ -416,12 +453,14 @@ Run legacy via `python -m legacy.uploadToNotion` (the module adjusts `sys.path` 
     matching already-exported books get their sync-generated blocks deleted and
     highlights re-uploaded (user-added blocks preserved; page id/relations stable)
   - `READING_LIST_PAGES`: empty = off; `all` or comma-separated title substrings — complete
-    sync-created 📚 Personal Reading List pages (layout, cover, card gallery, 書籍種類; only
-    empty parts are written). Needs `NOTION_BOOKS_DATABASE_ID`; gallery + 書籍種類 also need
+    sync-created 📚 Personal Reading List pages (layout, cover, card board, 書籍種類; only
+    empty parts are written). Needs `NOTION_BOOKS_DATABASE_ID`; board + 書籍種類 also need
     `NOTION_ZETTELKASTEN_DATABASE_ID`.
     書籍種類 also needs the type DB (「Dante 閱讀標籤分類庫」) shared with the integration —
     the API omits relation properties whose target DB is not shared.
   - `GOOGLE_BOOKS_API_KEY`: optional; only for books without a Kobo `ImageId`.
+  - Card role board (`tools/build_card_board.py`): `OLLAMA_CARD_MAP_MODEL` (default `gemma4:12b`, never
+    falls back to `OLLAMA_MODEL`), `OLLAMA_CARD_MAP_TIMEOUT_SECONDS` (default `600`).
   - Card infographics (`tools/make_card_infographic.py`): `INFOGRAPHICS_OUTPUT_DIR`
     (default `infographics_out`, gitignored), `OLLAMA_INFOGRAPHIC_MODEL` (optional; falls back
     to `OLLAMA_MODEL` — a larger model such as `gemma4:12b` is recommended).
@@ -447,6 +486,7 @@ Run legacy via `python -m legacy.uploadToNotion` (the module adjusts `sys.path` 
   list), `來源劃線ID` (rich_text, enables per-highlight dedup). The old `主題`,
   `品質分數` and `狀態` columns are no longer written — review results stay local
   (see 卡片審核閘門). Existing columns in the user's DB are left alone, just unused.
+  看板欄位 `角色`／`閱讀順序`／`相關卡片` 由看板流程建立（見「卡片角色看板」），`做圖` 由做圖工具建立。
   回訪／視覺欄位（同樣由 `_ensure_schema` 自動建立，**刪了下次卡片同步會建回來**）：
   `加工狀態` (select：🌱未加工/🔧待修正/🌿已重寫/🌳永久筆記/🗑️淘汰，建卡時一律寫 🌱，見「卡片重審」)、
   `建立日期` (created_time，值由 Notion 自算)、`上次回顧` (date，純手動)。每張卡另有 page **cover**（依 Tags 分類
@@ -504,7 +544,7 @@ Run legacy via `python -m legacy.uploadToNotion` (the module adjusts `sys.path` 
   still lives at project root and the `legacy/` copy remains for the legacy entry —
   the legacy version can be retired once no longer used.
 - See `docs/ZETTELKASTEN_IMPROVEMENTS.md` for the remaining roadmap (cross-card
-  linking #3-2/#3-3 not yet done).
+  linking: #3-2 same-book links done via 卡片角色看板; #3-3 cross-book not yet done).
 - ~~**資料純度**~~：已解（2026-07-14，劃線頁 v2 第 1 批）——`_BOOKMARK_FILTER` 過濾
   `Bookmark.Type='highlight'` 與 `Hidden`，130 筆空白 dogear/markup 不再混入。
 - **Kobo 未匯出資訊**：完整盤點見 spec `2026-09-28-reading-list-book-pages-design.md` 的附錄
