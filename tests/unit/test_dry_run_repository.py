@@ -21,6 +21,9 @@ class FakeNotionRepository:
     def sync_book_highlights(self, page_id, highlights):
         self.write_calls.append(("sync", page_id))
 
+    def has_newer_reading_progress(self, page_id, book):
+        return False
+
     def update_book_metadata(self, page_id, book):
         self.write_calls.append(("metadata", page_id))
 

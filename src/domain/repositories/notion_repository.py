@@ -33,6 +33,10 @@ class NotionRepository(ABC):
         """更新書籍元數據"""
         pass
     
+    def has_newer_reading_progress(self, page_id: str, book: Book) -> bool:
+        """Notion 上的閱讀進度是否比這份書庫新（是的話 update_book_metadata 不會蓋掉它）"""
+        return False
+
     @abstractmethod
     def add_book_cover(self, page_id: str, book: Book) -> None:
         """補上書籍封面（icon＋cover）；無效的舊 Open Library 封面會被替換或清除"""

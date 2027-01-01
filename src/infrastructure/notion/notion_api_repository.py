@@ -9,6 +9,7 @@ from notion_client.errors import APIResponseError
 from ...domain.entities.book import Book
 from ...domain.entities.highlight import Highlight
 from ...domain.repositories.notion_repository import NotionRepository
+from ...domain.services.reading_progress_rules import is_older_reading_record
 from ..external.cover_fetcher import CoverFinder, is_kobo_cdn_visual, is_legacy_openlibrary_url
 from .cover_uploader import CoverUploader, file_upload_ref
 from .highlight_page_blocks import (
@@ -35,6 +36,11 @@ _MAX_BLOCKS_PER_REQUEST = 100
 # 頂層的 paragraph、toggle、quote、heading_2… 視為使用者手動內容，一律保留。
 _SYNC_GENERATED_BLOCK_TYPES = frozenset(
     {"heading_1", "bulleted_list_item", "callout", "divider"}
+)
+
+# 來自 Kobo 閱讀紀錄的欄位：書庫比 Notion 舊時整組不寫，其他欄位（作者、ISBN…）照常更新。
+_READING_PROGRESS_FIELDS = (
+    "SpendReadingTime", "LastReadDate", "LastFinishedReadTime", "PercentageRead",
 )
 
 
@@ -123,6 +129,10 @@ class NotionApiRepository(NotionRepository):
 
     def update_book_metadata(self, page_id: str, book: Book) -> None:
         properties = self._build_properties(book)
+        if any(name in properties for name in _READING_PROGRESS_FIELDS) \
+                and self.has_newer_reading_progress(page_id, book):
+            for name in _READING_PROGRESS_FIELDS:
+                properties.pop(name, None)
         if not properties:
             return
         retry_with_backoff(
@@ -130,6 +140,25 @@ class NotionApiRepository(NotionRepository):
             self._rate_limiter,
         )
         logger.info(f"批次更新 {len(properties)} 個屬性 for page {page_id}")
+
+    def has_newer_reading_progress(self, page_id: str, book: Book) -> bool:
+        """讀不到頁面時也回 True：不知道 Notion 現在是什麼，就不要蓋掉它。"""
+        try:
+            page = retry_with_backoff(
+                lambda: self._client.pages.retrieve(page_id),
+                self._rate_limiter,
+            ) or {}
+        except Exception as e:  # noqa: BLE001 — 只影響進度欄位，這本書其他部分照常同步
+            logger.warning(f"讀不到 '{book.title}' 在 Notion 的閱讀進度，這次不更新進度: {e}")
+            return True
+        prop = (page.get("properties") or {}).get("LastReadDate") or {}
+        notion_date = (prop.get("date") or {}).get("start")
+        if not is_older_reading_record(book.date_last_read, notion_date):
+            return False
+        logger.warning(
+            f"'{book.title}' 的本機閱讀紀錄（{book.date_last_read}）比 Notion（{notion_date}）舊，"
+            "保留 Notion 的閱讀進度。這台的 KoboReader.sqlite 可能不是最新的")
+        return True
 
     def add_book_cover(self, page_id: str, book: Book) -> None:
         visuals = self._existing_visuals(page_id)

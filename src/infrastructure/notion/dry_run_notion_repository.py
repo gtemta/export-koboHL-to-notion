@@ -63,7 +63,11 @@ class DryRunNotionRepository(NotionRepository):
         )
 
     def update_book_metadata(self, page_id: str, book: Book) -> None:
-        logger.info(f"{_PREFIX} 將更新 '{book.title}' 的元數據 (page {page_id})")
+        kept = ""
+        if not page_id.startswith(DRY_RUN_PAGE_ID_PREFIX) \
+                and self._inner.has_newer_reading_progress(page_id, book):
+            kept = "（保留 Notion 較新的閱讀進度）"
+        logger.info(f"{_PREFIX} 將更新 '{book.title}' 的元數據{kept} (page {page_id})")
 
     def add_book_cover(self, page_id: str, book: Book) -> None:
         logger.info(f"{_PREFIX} 將檢查並補上 '{book.title}' 的封面 (page {page_id})")
