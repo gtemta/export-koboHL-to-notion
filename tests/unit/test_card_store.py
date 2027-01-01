@@ -116,9 +116,11 @@ class _FakeRepo:
         self.uploaded = []
         self.fail_first = fail_first
         self.calls = 0
+        self.finished_flags = []
 
-    def upload_cards(self, cards, book_title, source_page_id=None, percent_read=None):
+    def upload_cards(self, cards, book_title, source_page_id=None, finished=False):
         self.calls += 1
+        self.finished_flags.append(finished)
         if self.fail_first and self.calls == 1:
             raise RuntimeError("simulated upload failure")
         self.uploaded.append((book_title, list(cards)))
@@ -128,7 +130,7 @@ class _FakeRepo:
 class _Book:
     def __init__(self, title):
         self.title = title
-        self.percent_read = None
+        self.is_finished = True
 
 
 class TestUseCaseResume(unittest.TestCase):
@@ -158,6 +160,8 @@ class TestUseCaseResume(unittest.TestCase):
         self.assertEqual(gen.calls, 1)  # generator not re-invoked
         self.assertEqual(len(repo.uploaded), 1)
         self.assertIsNone(self.store.load_pending("我的書"))  # marked uploaded
+        # 產卡與續傳兩條路徑都要把「讀完過」帶到新書頁的 Status
+        self.assertEqual(repo.finished_flags, [True, True])
 
 
 if __name__ == "__main__":

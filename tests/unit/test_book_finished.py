@@ -4,6 +4,7 @@ import sqlite3
 import tempfile
 import unittest
 
+from backfill_zettelkasten import lookup_finished_by_title
 from src.domain.entities.book import Book
 from src.infrastructure.persistence.kobo_sqlite_repository import KoboSqliteRepository
 
@@ -76,6 +77,17 @@ class TestReadingFinishedRecords(unittest.TestCase):
         books = self._books()
         self.assertEqual(set(books), {"done", "event", "reading"})
         self.assertFalse(any(b.has_finished_event for b in books.values()))
+
+    def test_lookup_finished_by_title(self):
+        self.assertTrue(lookup_finished_by_title(self.db_path, "done"))
+        self.assertFalse(lookup_finished_by_title(self.db_path, "reading"))
+        self.assertFalse(lookup_finished_by_title(self.db_path, "沒有這本書"))
+
+    def test_lookup_without_a_library_file(self):
+        """sqlite 連到不存在的路徑會建出空檔；之後會被誤認成書庫。"""
+        missing = self.db_path + ".missing"
+        self.assertFalse(lookup_finished_by_title(missing, "done"))
+        self.assertFalse(os.path.exists(missing))
 
 
 if __name__ == "__main__":

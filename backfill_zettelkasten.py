@@ -32,6 +32,7 @@ from src.infrastructure.notion.retry_policy import retry_with_backoff
 from src.infrastructure.notion.zettelkasten_card_repository import (
     ZettelkastenCardRepository,
 )
+from src.infrastructure.persistence.kobo_sqlite_repository import KoboSqliteRepository
 from zettelkasten_generator import ZettelkastenCard, ZettelkastenLLMEnhancer
 
 logger = logging.getLogger("backfill_zettelkasten")
@@ -45,9 +46,6 @@ _BOOK_BY_BOOKMARK_SQL = (
     "SELECT c.Title, c.___PercentRead FROM Bookmark b "
     "INNER JOIN content c ON b.VolumeID = c.ContentID "
     "WHERE b.BookmarkID = ? LIMIT 1"
-)
-_PERCENT_BY_TITLE_SQL = (
-    "SELECT ___PercentRead FROM content WHERE Title = ? LIMIT 1"
 )
 
 
@@ -124,13 +122,14 @@ def lookup_book_by_bookmark(
         return None
 
 
-def lookup_percent_by_title(kobo_db: str, title: str) -> Optional[float]:
+def lookup_finished_by_title(kobo_db: str, title: str) -> bool:
+    if not Path(kobo_db).exists():  # sqlite would create an empty file here
+        return False
     try:
-        with sqlite3.connect(kobo_db) as conn:
-            row = conn.execute(_PERCENT_BY_TITLE_SQL, (title,)).fetchone()
-        return row[0] if row else None
+        books = KoboSqliteRepository(kobo_db).get_all_books()
     except sqlite3.Error:
-        return None
+        return False
+    return any(book.is_finished for book in books if book.title == title)
 
 
 def find_kobo_page_id(client, kobo_db_id: str, book_title: str, limiter) -> Optional[str]:
@@ -228,12 +227,12 @@ def main() -> None:
 
         books_page_id = None
         if need_source:
-            percent = lookup_percent_by_title(settings.kobo_db_path, book_title)
+            finished = lookup_finished_by_title(settings.kobo_db_path, book_title)
             kobo_page_id = find_kobo_page_id(
                 client, settings.notion_database_id, book_title, limiter
             )
             books_page_id = card_repo.resolve_book_page(
-                book_title, kobo_page_id, percent
+                book_title, kobo_page_id, finished
             )
             if not books_page_id:
                 logger.warning(f"'{book_title}' 無法取得 Reading List 頁面，來源不補")

@@ -68,20 +68,16 @@ def _make_repo(books_schema=None):
 
 class TestBookStatusName(unittest.TestCase):
     def test_finished_book(self):
-        self.assertEqual(ReadingListRepository._book_status_name(100), "🔖閱讀完畢")
-        self.assertEqual(ReadingListRepository._book_status_name(99), "🔖閱讀完畢")
+        self.assertEqual(ReadingListRepository._book_status_name(True), "🔖閱讀完畢")
 
     def test_in_progress_book(self):
-        self.assertEqual(ReadingListRepository._book_status_name(42), "📖 閱讀中")
-
-    def test_unknown_progress_counts_as_reading(self):
-        self.assertEqual(ReadingListRepository._book_status_name(None), "📖 閱讀中")
+        self.assertEqual(ReadingListRepository._book_status_name(False), "📖 閱讀中")
 
 
 class TestCreateBookPage(unittest.TestCase):
     def test_full_payload(self):
         repo = _make_repo()
-        page_id = repo._create_book_page("多巴胺國度：副標", "kobo-page-1", 100)
+        page_id = repo._create_book_page("多巴胺國度：副標", "kobo-page-1", finished=True)
         self.assertEqual(page_id, "new-books-page")
 
         created = repo._client.created[0]
@@ -95,14 +91,14 @@ class TestCreateBookPage(unittest.TestCase):
 
     def test_no_source_page_skips_relation(self):
         repo = _make_repo()
-        repo._create_book_page("佛教入門", None, 50)
+        repo._create_book_page("佛教入門", None, finished=False)
         props = repo._client.created[0]["properties"]
         self.assertNotIn("Kobo EReader", props)
         self.assertEqual(props["Status"]["select"]["name"], "📖 閱讀中")
 
     def test_missing_schema_columns_skipped(self):
         repo = _make_repo(books_schema={"Name": {"type": "title"}})
-        repo._create_book_page("佛教入門", "kobo-page-1", 100)
+        repo._create_book_page("佛教入門", "kobo-page-1", finished=True)
         props = repo._client.created[0]["properties"]
         self.assertEqual(set(props.keys()), {"Name"})
 
@@ -150,8 +146,10 @@ class TestBackfillKoboRelation(unittest.TestCase):
 class TestResolveOrCreate(unittest.TestCase):
     def test_falls_through_to_create(self):
         repo = _make_repo()
-        page_id = repo.resolve_or_create("完全不存在的書", "kobo-page-1", 100)
+        page_id = repo.resolve_or_create("完全不存在的書", "kobo-page-1", finished=True)
         self.assertEqual(page_id, "new-books-page")
+        status = repo._client.created[0]["properties"]["Status"]["select"]["name"]
+        self.assertEqual(status, "🔖閱讀完畢")
         # reverse lookup + equals + contains queries all ran and found nothing
         self.assertGreaterEqual(len(repo._client.queries), 3)
 
@@ -186,8 +184,8 @@ class TestCardRepositoryDelegates(unittest.TestCase):
             token="t", database_id="cards-db",
             books_database_id="books-db", reading_list=spy,
         )
-        self.assertEqual(repo.resolve_book_page("書", "kobo-1", 50), "books-page-9")
-        self.assertEqual(spy.calls, [("書", "kobo-1", 50)])
+        self.assertEqual(repo.resolve_book_page("書", "kobo-1", finished=True), "books-page-9")
+        self.assertEqual(spy.calls, [("書", "kobo-1", True)])
 
 
 if __name__ == "__main__":

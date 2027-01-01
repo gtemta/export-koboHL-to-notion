@@ -123,14 +123,14 @@ class ZettelkastenCardRepository:
         cards: List[ZettelkastenCard],
         book_title: str,
         source_page_id: Optional[str] = None,
-        percent_read: Optional[float] = None,
+        finished: bool = False,
     ) -> int:
         if not cards:
             return 0
 
         self._ensure_schema()
 
-        books_page_id = self._find_book_page(book_title, source_page_id, percent_read)
+        books_page_id = self._find_book_page(book_title, source_page_id, finished)
         if self._books_database_id and books_page_id is None:
             logger.warning(
                 f"Books DB 找不到也建不了 '{book_title}'，卡片會建立但不會連結「來源」"
@@ -187,11 +187,11 @@ class ZettelkastenCardRepository:
         self,
         book_title: str,
         source_page_id: Optional[str] = None,
-        percent_read: Optional[float] = None,
+        finished: bool = False,
     ) -> Optional[str]:
         """Public entry for backfill tooling: Books-DB page id for a title,
         auto-creating the page when the book isn't listed yet."""
-        return self._find_book_page(book_title, source_page_id, percent_read)
+        return self._find_book_page(book_title, source_page_id, finished)
 
     def ensure_schema(self) -> None:
         """Public entry for backfill tooling: create the optional 卡片盒
@@ -617,14 +617,14 @@ class ZettelkastenCardRepository:
         self,
         book_title: str,
         source_page_id: Optional[str] = None,
-        percent_read: Optional[float] = None,
+        finished: bool = False,
     ) -> Optional[str]:
         """E4: Books-DB page for a card's 來源 relation — reverse lookup → title
         match → auto-create, implemented in ReadingListRepository."""
         if self._reading_list is None:
             return None
         return self._reading_list.resolve_or_create(
-            book_title, source_page_id, percent_read
+            book_title, source_page_id, finished
         )
 
     def _cards_linked_to(self, books_page_id: str) -> Iterator[dict]:
