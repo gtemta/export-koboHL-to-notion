@@ -10,16 +10,35 @@ class FakeNotionRepository:
 
     def __init__(self):
         self.write_calls = []
+        self.reason_lookups = []
+        self.blocked_reason = None
 
     def check_book_exists(self, title, is_exported=True):
         return {"is_target_valid": False, "pageId": None}
 
+    def prepare_highlight_sync(self):
+        self.write_calls.append(("prepare",))
+
+    def find_highlight_page(self, title):
+        return None
+
     def create_book_entry(self, title):
         self.write_calls.append(("create", title))
+        return "real-page"
+
+    def sync_book_highlights(self, page_id, highlights, finished=False):
+        self.write_calls.append(("sync", page_id))
+
+    def replace_book_highlights(self, page_id, highlights, finished=False):
+        self.write_calls.append(("replace", page_id))
         return True
 
-    def sync_book_highlights(self, page_id, highlights):
-        self.write_calls.append(("sync", page_id))
+    def mark_exported(self, page_id):
+        self.write_calls.append(("mark", page_id))
+
+    def rebuild_blocked_reason(self, page_id, highlights):
+        self.reason_lookups.append(page_id)
+        return self.blocked_reason
 
     def has_newer_reading_progress(self, page_id, book):
         return False
@@ -36,15 +55,45 @@ class TestDryRunNotionRepository(unittest.TestCase):
         self.inner = FakeNotionRepository()
         self.repo = DryRunNotionRepository(self.inner)
 
-    def test_writes_never_reach_inner(self):
+    def test_dry_run_never_writes(self):
         book = SimpleNamespace(title="測試書")
         highlight = SimpleNamespace(
             chapter_name="第一章", toc_chapter=None, toc_section=None)
+        self.repo.prepare_highlight_sync()
         self.repo.create_book_entry("測試書")
-        self.repo.sync_book_highlights("page-1", [highlight])
+        self.repo.sync_book_highlights("page-1", [highlight], finished=True)
+        self.assertTrue(
+            self.repo.replace_book_highlights("page-1", [highlight], finished=True))
+        self.repo.mark_exported("page-1")
         self.repo.update_book_metadata("page-1", book)
         self.repo.add_book_cover("page-1", book)
         self.assertEqual(self.inner.write_calls, [])
+
+    def test_dry_run_create_returns_fake_id(self):
+        first, second = (self.repo.create_book_entry(t) for t in ("甲", "乙"))
+        self.assertTrue(first.startswith("dry-run-page-"))
+        self.assertNotEqual(first, second)
+
+    def test_dry_run_reports_skipped_rebuild(self):
+        self.inner.blocked_reason = "裡面有使用者的內容"
+        with self.assertLogs("src.infrastructure.notion.dry_run_notion_repository",
+                             "INFO") as logs:
+            self.assertFalse(self.repo.replace_book_highlights("page-1", []))
+        self.assertIn("將跳過重建", logs.output[0])
+        self.assertIn("裡面有使用者的內容", logs.output[0])
+
+    def test_fake_page_is_never_looked_up(self):
+        self.repo.replace_book_highlights("dry-run-page-1", [])
+        self.assertEqual(self.inner.reason_lookups, [])
+
+    def test_finished_decides_whether_exported_is_previewed(self):
+        for finished in (True, False):
+            with self.assertLogs("src.infrastructure.notion.dry_run_notion_repository",
+                                 "INFO") as logs:
+                self.repo.sync_book_highlights("page-1", [], finished=finished)
+                self.repo.replace_book_highlights("page-1", [], finished=finished)
+            for line in logs.output:
+                self.assertEqual("勾選 Exported" in line, finished)
 
     def test_created_book_gets_fake_page_id_on_requery(self):
         self.assertTrue(self.repo.create_book_entry("測試書"))

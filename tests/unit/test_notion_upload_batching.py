@@ -137,7 +137,7 @@ class TestAppendBlocksReturningIds(unittest.TestCase):
 
 class TestSyncBookHighlightsOrchestration(unittest.TestCase):
     def test_created_count_mismatch_raises_and_skips_exported(self):
-        """建立數量不符 → RuntimeError，且不勾選 Exported。"""
+        """建立數量不符 → RuntimeError，且不記錄劃線數、不勾選 Exported。"""
         highlights = [_highlight("劃線", "第一章")]
         client = _FakeNotionClient(drop_one_result=True)
         with self.assertRaises(RuntimeError):
@@ -151,7 +151,7 @@ class TestSyncBookHighlightsOrchestration(unittest.TestCase):
             _highlight("章二劃線", "第二章", section="小節"),
         ]
         client = _FakeNotionClient()
-        _repo(client).sync_book_highlights("page-x", highlights)
+        _repo(client).sync_book_highlights("page-x", highlights, finished=True)
 
         # 首次 append：頁首標題 + 2 章 toggle heading，掛在頁面上
         first_id, first_children = client.append_calls[0]

@@ -7,7 +7,6 @@ from src.config.settings import Settings
 from src.domain.entities.book import Book
 from src.domain.entities.highlight import Highlight
 from src.domain.services.chapter_extractor import ChapterExtractor
-from src.infrastructure.notion.notion_api_repository import NotionApiRepository
 
 
 class TestResyncSettings(unittest.TestCase):
@@ -41,19 +40,6 @@ class TestResyncSettings(unittest.TestCase):
         with mock.patch.dict(os.environ, env):
             s = Settings.from_env()
         self.assertEqual(s.resync_highlights, ["物哀"])
-
-
-class TestSyncGeneratedBlockFilter(unittest.TestCase):
-    def test_sync_generated_types(self):
-        for t in ("heading_1", "bulleted_list_item", "callout", "divider"):
-            self.assertTrue(
-                NotionApiRepository._is_sync_generated({"type": t}), t)
-
-    def test_user_content_types_preserved(self):
-        for t in ("paragraph", "toggle", "image", "quote", "heading_2",
-                  "to_do", "child_page"):
-            self.assertFalse(
-                NotionApiRepository._is_sync_generated({"type": t}), t)
 
 
 class _FakeBookRepo:

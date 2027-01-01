@@ -1,8 +1,9 @@
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ..entities.book import Book
 from ..entities.highlight import Highlight
+from ..entities.highlight_page import HighlightPage
 
 
 class NotionRepository(ABC):
@@ -14,19 +15,40 @@ class NotionRepository(ABC):
         pass
     
     @abstractmethod
-    def create_book_entry(self, title: str) -> bool:
-        """創建新的書籍條目"""
+    def find_highlight_page(self, title: str) -> Optional[HighlightPage]:
+        """書名完全相同的劃線頁；沒有則 None。查詢失敗會拋出，不可當成「沒有」而另建一頁"""
+        pass
+
+    @abstractmethod
+    def create_book_entry(self, title: str) -> Optional[str]:
+        """創建新的書籍條目，回傳頁面 id；失敗回傳 None"""
+        pass
+
+    def prepare_highlight_sync(self) -> None:
+        """同步開始前的準備（例如建立缺少的欄位）；每輪呼叫一次"""
+        return None
+    
+    @abstractmethod
+    def sync_book_highlights(self, page_id: str, highlights: List[Highlight],
+                             finished: bool = False) -> None:
+        """上傳劃線並記錄劃線數；`finished`（讀完過）時一併勾選 Exported"""
         pass
     
     @abstractmethod
-    def sync_book_highlights(self, page_id: str, highlights: List[Highlight]) -> None:
-        """同步書籍高亮到Notion頁面"""
+    def replace_book_highlights(self, page_id: str, highlights: List[Highlight],
+                                finished: bool = False) -> bool:
+        """重建頁面劃線：刪除同步產生的 block 後重新上傳。會刪到使用者內容時整頁不動，回傳 False"""
         pass
-    
+
     @abstractmethod
-    def replace_book_highlights(self, page_id: str, highlights: List[Highlight]) -> None:
-        """重建頁面劃線：刪除同步產生的 block 後重新上傳（使用者手動內容保留）"""
+    def mark_exported(self, page_id: str) -> None:
+        """勾選 Exported（讀完過且劃線已是最新）；沒有對應的取消操作"""
         pass
+
+    def rebuild_blocked_reason(self, page_id: str,
+                               highlights: List[Highlight]) -> Optional[str]:
+        """現在重建會被跳過的原因；None＝可以重建。只讀取"""
+        return None
 
     @abstractmethod
     def update_book_metadata(self, page_id: str, book: Book) -> None:

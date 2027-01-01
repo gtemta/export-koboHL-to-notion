@@ -1,14 +1,16 @@
 """Notion API implementation of NotionRepository."""
 import logging
 import math
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from notion_client import Client
 from notion_client.errors import APIResponseError
 
 from ...domain.entities.book import Book
 from ...domain.entities.highlight import Highlight
+from ...domain.entities.highlight_page import HighlightPage, PageBlock
 from ...domain.repositories.notion_repository import NotionRepository
+from ...domain.services.highlight_sync_rules import RebuildPlan, plan_rebuild, uploadable_count
 from ...domain.services.reading_progress_rules import is_older_reading_record
 from ..external.cover_fetcher import CoverFinder, is_kobo_cdn_visual, is_legacy_openlibrary_url
 from .cover_uploader import CoverUploader, file_upload_ref
@@ -30,13 +32,11 @@ logger = logging.getLogger(__name__)
 _BATCH_SIZE = 80
 _MAX_BLOCKS_PER_REQUEST = 100
 
-# sync_book_highlights 產生的「頂層」block 類型；resync 重建時只刪這些
-# （v2 版面的 quote/小節 heading_2 巢狀在章 toggle=heading_1 內，隨父塊遞迴刪除；
-# bulleted_list_item/divider 保留是為了清掉 v1 舊版頁面）。
-# 頂層的 paragraph、toggle、quote、heading_2… 視為使用者手動內容，一律保留。
-_SYNC_GENERATED_BLOCK_TYPES = frozenset(
-    {"heading_1", "bulleted_list_item", "callout", "divider"}
-)
+_TITLE_PROPERTY = "Title"
+_EXPORTED_PROPERTY = "Exported"
+# 上次完整上傳的劃線數：和 Kobo 比對後決定要不要重建。重建前先清空、全部上傳完才寫回，
+# 所以中途斷掉會停在空白，下次同步就會再重建。
+_SYNCED_COUNT_PROPERTY = "已同步劃線數"
 
 # 來自 Kobo 閱讀紀錄的欄位：書庫比 Notion 舊時整組不寫，其他欄位（作者、ISBN…）照常更新。
 _READING_PROGRESS_FIELDS = (
@@ -44,8 +44,29 @@ _READING_PROGRESS_FIELDS = (
 )
 
 
+def _is_exported(page: Dict[str, Any]) -> bool:
+    return bool((page.get("properties", {}).get(_EXPORTED_PROPERTY) or {}).get("checkbox"))
+
+
+def _synced_count(page: Dict[str, Any]) -> Optional[int]:
+    return (page.get("properties", {}).get(_SYNCED_COUNT_PROPERTY) or {}).get("number")
+
+
+def _page_preference(page: Dict[str, Any]) -> Tuple[bool, bool, str]:
+    """同名頁的優先序（越小越優先）：有同步紀錄 → 已勾 Exported → 最早建立。"""
+    return _synced_count(page) is None, not _is_exported(page), page.get("created_time", "")
+
+
+def _plain_text(block: Dict[str, Any]) -> str:
+    rich_text = (block.get(block.get("type", "")) or {}).get("rich_text") or []
+    return "".join(part.get("plain_text", "") for part in rich_text)
+
+
 class NotionApiRepository(NotionRepository):
     """Thin wrapper around notion_client with retry + rate-limit handling."""
+
+    # 這個 integration 自己的 user id；第一次要分辨「誰建立的區塊」時才查
+    _own_user_id: Optional[str] = None
 
     def __init__(self, token: str, database_id: str,
                  rate_limiter: Optional[NotionRateLimiter] = None,
@@ -86,13 +107,55 @@ class NotionApiRepository(NotionRepository):
             logger.error(f"check_book_exists('{title}') 失敗: {e}", exc_info=True)
             return {"is_target_valid": False, "pageId": None}
 
-    def create_book_entry(self, title: str) -> bool:
-        page_id = self._create_and_return_page_id(title)
-        return page_id is not None
+    def prepare_highlight_sync(self) -> None:
+        schema = (retry_with_backoff(
+            lambda: self._client.databases.retrieve(database_id=self._database_id),
+            self._rate_limiter,
+        ) or {}).get("properties", {})
+        column = schema.get(_SYNCED_COUNT_PROPERTY)
+        if column is None:
+            retry_with_backoff(
+                lambda: self._client.databases.update(
+                    database_id=self._database_id,
+                    properties={_SYNCED_COUNT_PROPERTY: {"number": {}}},
+                ),
+                self._rate_limiter,
+            )
+            logger.info(f"劃線資料庫新增欄位「{_SYNCED_COUNT_PROPERTY}」")
+        elif column.get("type") != "number":
+            raise RuntimeError(
+                f"劃線資料庫的「{_SYNCED_COUNT_PROPERTY}」欄必須是數字欄，"
+                f"目前是 {column.get('type')}；請改名或刪除後再執行")
 
-    def sync_book_highlights(self, page_id: str, highlights: List[Highlight]) -> None:
+    def find_highlight_page(self, title: str) -> Optional[HighlightPage]:
+        """書名要完全相同：重建會刪除內容，不能因為書名互相包含而認錯頁。"""
+        response = retry_with_backoff(
+            lambda: self._client.databases.query(
+                database_id=self._database_id,
+                filter={"property": _TITLE_PROPERTY, "title": {"equals": title}},
+            ),
+            self._rate_limiter,
+        ) or {}
+        candidates = response.get("results", [])
+        if not candidates:
+            return None
+        if len(candidates) > 1:
+            logger.warning(f"標題 '{title}' 有 {len(candidates)} 個劃線頁，採用有同步紀錄的那個")
+        chosen = min(candidates, key=_page_preference)
+        # 查詢結果會延遲約 2 分鐘；劃線數與勾選狀態以直接讀頁為準
+        page = retry_with_backoff(
+            lambda: self._client.pages.retrieve(chosen["id"]),
+            self._rate_limiter,
+        ) or {}
+        return HighlightPage(chosen["id"], _is_exported(page), _synced_count(page))
+
+    def create_book_entry(self, title: str) -> Optional[str]:
+        return self._create_and_return_page_id(title)
+
+    def sync_book_highlights(self, page_id: str, highlights: List[Highlight],
+                             finished: bool = False) -> None:
         """Upload highlights as 章 toggle → 小節 toggle → quote（💭 註記為
-        quote 的 child），then mark book as exported."""
+        quote 的 child）；全部成功後才記錄劃線數，讀完過的書一併勾選 Exported。"""
         tree = chapter_tree(highlights)
         logger.info(
             f"開始同步 {len(highlights)} 個劃線（{len(tree)} 章）到 page {page_id}")
@@ -112,20 +175,35 @@ class NotionApiRepository(NotionRepository):
                 f"{n_sections} 小節）")
             self._append_chapter_children(block["id"], chapter_children(group))
 
-        retry_with_backoff(
-            lambda: self._client.pages.update(
-                page_id=page_id,
-                properties={"Exported": {"checkbox": True}},
-            ),
-            self._rate_limiter,
-        )
+        state: Dict[str, Any] = {
+            _SYNCED_COUNT_PROPERTY: {"number": uploadable_count(highlights)}}
+        if finished:
+            state[_EXPORTED_PROPERTY] = {"checkbox": True}
+        self._update_page(page_id, state)
 
-    def replace_book_highlights(self, page_id: str, highlights: List[Highlight]) -> None:
-        """Rebuild the page's highlight blocks: delete sync-generated blocks,
-        keep user-added content, then re-upload."""
-        deleted = self._delete_sync_generated_blocks(page_id)
-        logger.info(f"重建 page {page_id}: 已刪除 {deleted} 個同步產生的 block")
-        self.sync_book_highlights(page_id, highlights)
+    def replace_book_highlights(self, page_id: str, highlights: List[Highlight],
+                                finished: bool = False) -> bool:
+        """刪除同步產生的區塊後重新上傳；會刪到使用者內容時整頁不動，回傳 False。"""
+        plan = self._plan_rebuild(page_id, highlights)
+        if plan.blocked_reason:
+            logger.warning(f"跳過重建 page {page_id}：{plan.blocked_reason}")
+            return False
+        self._update_page(page_id, {_SYNCED_COUNT_PROPERTY: {"number": None}})
+        for block_id in plan.delete_ids:
+            retry_with_backoff(
+                lambda b=block_id: self._client.blocks.delete(block_id=b),
+                self._rate_limiter,
+            )
+        logger.info(f"重建 page {page_id}: 已刪除 {len(plan.delete_ids)} 個同步產生的 block")
+        self.sync_book_highlights(page_id, highlights, finished)
+        return True
+
+    def mark_exported(self, page_id: str) -> None:
+        self._update_page(page_id, {_EXPORTED_PROPERTY: {"checkbox": True}})
+
+    def rebuild_blocked_reason(self, page_id: str,
+                               highlights: List[Highlight]) -> Optional[str]:
+        return self._plan_rebuild(page_id, highlights).blocked_reason
 
     def update_book_metadata(self, page_id: str, book: Book) -> None:
         properties = self._build_properties(book)
@@ -343,9 +421,38 @@ class NotionApiRepository(NotionRepository):
                 self._rate_limiter,
             )
 
-    @staticmethod
-    def _is_sync_generated(block: Dict[str, Any]) -> bool:
-        return block.get("type") in _SYNC_GENERATED_BLOCK_TYPES
+    def _update_page(self, page_id: str, properties: Dict[str, Any]) -> None:
+        retry_with_backoff(
+            lambda: self._client.pages.update(page_id=page_id, properties=properties),
+            self._rate_limiter,
+        )
+
+    def _plan_rebuild(self, page_id: str, highlights: List[Highlight]) -> RebuildPlan:
+        return plan_rebuild(
+            self._read_blocks(page_id), [h.text for h in highlights], PAGE_TITLE)
+
+    def _read_blocks(self, parent_id: str) -> Tuple[PageBlock, ...]:
+        """一層區塊，連同同步建立的區塊底下的每一層。使用者建立的區塊一律保留，不必往下讀。"""
+        own_id = self._get_own_user_id()
+        blocks: List[PageBlock] = []
+        for raw in self._list_page_blocks(parent_id):
+            by_sync = (raw.get("created_by") or {}).get("id") == own_id
+            blocks.append(PageBlock(
+                id=raw["id"],
+                type=raw.get("type", ""),
+                text=_plain_text(raw),
+                created_by_sync=by_sync,
+                edited_by_sync=(raw.get("last_edited_by") or {}).get("id") == own_id,
+                children=(self._read_blocks(raw["id"])
+                          if by_sync and raw.get("has_children") else ()),
+            ))
+        return tuple(blocks)
+
+    def _get_own_user_id(self) -> str:
+        if self._own_user_id is None:
+            self._own_user_id = retry_with_backoff(
+                lambda: self._client.users.me(), self._rate_limiter)["id"]
+        return self._own_user_id
 
     def _list_page_blocks(self, page_id: str) -> List[Dict[str, Any]]:
         blocks: List[Dict[str, Any]] = []
@@ -362,15 +469,3 @@ class NotionApiRepository(NotionRepository):
             if not response.get("has_more"):
                 return blocks
             cursor = response.get("next_cursor")
-
-    def _delete_sync_generated_blocks(self, page_id: str) -> int:
-        deleted = 0
-        for block in self._list_page_blocks(page_id):
-            if not self._is_sync_generated(block):
-                continue
-            retry_with_backoff(
-                lambda b=block: self._client.blocks.delete(block_id=b["id"]),
-                self._rate_limiter,
-            )
-            deleted += 1
-        return deleted
