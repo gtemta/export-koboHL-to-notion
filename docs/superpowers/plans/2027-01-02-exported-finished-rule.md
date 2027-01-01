@@ -124,12 +124,15 @@ def plan_rebuild(blocks: Sequence[PageBlock], highlight_texts: Iterable[str], pa
 - [ ] **Step 1: 寫失敗的測試**（`b(...)` 是建 `PageBlock` 的測試輔助函式，預設由同步建立與編輯；`TITLE = "📌 劃線筆記"`）
 
 ```python
-def test_rebuild_when_count_differs_or_unknown_or_forced():
+def test_rebuild_when_kobo_has_more_or_unknown_or_forced():
     assert needs_rebuild(14, None, False)
     assert needs_rebuild(15, 14, False)
-    assert needs_rebuild(13, 14, False)
     assert needs_rebuild(14, 14, True)
     assert not needs_rebuild(14, 14, False)
+
+def test_fewer_highlights_on_kobo_needs_an_explicit_request():     # 可能只剩 Notion 才有
+    assert not needs_rebuild(13, 14, False)
+    assert needs_rebuild(13, 14, True)
 
 def test_blank_highlights_are_not_counted():
     assert uploadable_count([hl("有字"), hl(""), hl("也有字")]) == 2
@@ -170,7 +173,7 @@ def test_blank_page_has_nothing_to_delete():
 - [ ] **Step 2: 跑測試確認失敗（ModuleNotFoundError）。**
 - [ ] **Step 3: 實作。** 比對文字前先去掉所有空白字元；可刪類型為 `heading_1`、`bulleted_list_item`、`callout`、`divider`，加上符合條件的 `paragraph`。
 - [ ] **Step 4: 全綠。**
-- [ ] **Step 5: Commit** `✨ feat: 劃線頁重建規則——數量不同才重建，有使用者內容就跳過`
+- [ ] **Step 5: Commit** `✨ feat: 劃線頁重建規則——Kobo 較多才重建，有使用者內容就跳過`
 
 ### Task 4: Notion 端讀頁、建欄位、安全重建
 
@@ -195,7 +198,8 @@ def rebuild_blocked_reason(self, page_id: str, highlights: List[Highlight]) -> O
 
 - [ ] **Step 1: 寫失敗的測試**
   - `test_creates_the_count_column_once`：schema 沒有 `已同步劃線數` → `databases.update` 一次，內容 `{"已同步劃線數": {"number": {}}}`；已有 number 欄 → 不呼叫；已有但不是 number → `RuntimeError`，訊息含欄名。
-  - `test_finds_page_by_exact_title`：查詢條件為 `{"property": "Title", "title": {"equals": 書名}}`；讀出 `exported`、`synced_count`；頁面沒有該欄 → `synced_count is None`；沒有結果 → `None`。
+  - `test_finds_page_by_exact_title`：查詢條件為 `{"property": "Title", "title": {"equals": 書名}}`；頁面沒有 `已同步劃線數` 欄 → `synced_count is None`；沒有結果 → `None`。
+  - `test_page_state_comes_from_the_page_not_the_query`：查詢結果是舊的（沒勾、沒數字），`pages.retrieve` 是已勾、14 → 回傳已勾、14（查詢索引會延遲約 2 分鐘）。
   - `test_same_titled_pages_pick_the_synced_one`：優先序為有數字 > 已勾 `Exported` > `created_time` 最早；傳入順序顛倒，結果不變。
   - `test_lookup_error_is_raised`：client 拋錯 → 往外拋，不回傳 `None`。
   - `test_upload_writes_count_and_exported_only_when_finished`：3 條劃線（1 條空白），最後一次 `pages.update` 在 `finished=True` 時為 `{"已同步劃線數": {"number": 2}, "Exported": {"checkbox": True}}`，`False` 時只有數字、沒有 `Exported` 鍵。
@@ -226,16 +230,17 @@ def rebuild_blocked_reason(self, page_id: str, highlights: List[Highlight]) -> O
 | `test_same_count_leaves_highlights_alone` | 數字＝Kobo、已勾 → 不 sync、不 replace、不 mark；中繼資料與封面照常更新 |
 | `test_unticked_page_is_not_uploaded_again` | 數字＝Kobo、沒勾、沒讀完 → 同上（《拐點》原本會重複的情況） |
 | `test_new_highlights_rebuild_an_exported_book` | 數字 14、Kobo 15、已勾 → replace 一次 |
+| `test_fewer_highlights_on_kobo_warns_instead_of_deleting` | 數字 14、Kobo 13、讀完過、沒勾 → 不 replace、不 mark，WARNING 含書名與兩個數字 |
 | `test_finished_book_gets_ticked_without_rebuild` | 數字＝Kobo、沒勾、讀完過 → 只有 `mark_exported` |
 | `test_finished_flag_is_passed_through` | 新書：`sync_book_highlights(..., finished=book.is_finished)`，讀完與沒讀完各一 |
-| `test_older_library_never_rebuilds` | `has_newer_reading_progress` 為 True、數字不同，且 RESYNC 命中 → 不 replace，WARNING 含書名 |
+| `test_older_library_never_rebuilds` | `has_newer_reading_progress` 為 True、Kobo 較多，且 RESYNC 命中 → 不 replace，WARNING 含書名 |
 | `test_skipped_rebuild_still_updates_metadata` | replace 回 `False` → 中繼資料、封面照做，不 mark，這本仍算成功 |
 | `test_lookup_failure_does_not_create_a_page` | `find_highlight_page` 拋錯 → 不 create，這本記為失敗，其他書照跑 |
 | `test_new_page_uses_returned_id` | create 回傳 `p9` → 上傳到 `p9`，不再查一次 |
 | `test_column_is_prepared_before_any_book` | `prepare_highlight_sync` 先於所有 `find_highlight_page`，只呼叫一次；它拋錯 → `execute()` 拋錯、沒有任何寫入 |
 
 - [ ] **Step 2: 跑測試確認失敗。**
-- [ ] **Step 3: 實作。** `_process_single_book` 改成：讀劃線（章名 fallback 一律套用）→ 找頁 → 沒有就建頁並上傳；有就依 `needs_rebuild` 決定重建、跳過或補勾 → 卡片 → 中繼資料 → 封面。
+- [ ] **Step 3: 實作。** `_process_single_book` 改成：讀劃線（章名 fallback 一律套用）→ 找頁 → 沒有就建頁並上傳；有就依 `needs_rebuild` 決定重建、跳過或補勾（數字相同才補勾） → 卡片 → 中繼資料 → 封面。
 - [ ] **Step 4: 全綠，且 `git grep -n check_book_exists -- src tests` 沒有結果。**
 - [ ] **Step 5: Commit** `🐛 fix: 沒勾 Exported 不再重複附加劃線，改依劃線數決定重建`
 
@@ -255,11 +260,11 @@ def rebuild_blocked_reason(self, page_id: str, highlights: List[Highlight]) -> O
 
 執行期間不可同時跑其他會碰 Notion 的工具，另一台電腦也不要同步。腳本放 scratchpad，不進 repo。
 
-- [ ] **Step 1: 填數字。** 呼叫 `prepare_highlight_sync()` 建欄位；對「quote 數＝Kobo 劃線數，且頁內沒有別人建立或編輯的區塊」的新版面頁直接寫入 `已同步劃線數`。寫入前重新比對一次，不沿用舊盤點。
-- [ ] **Step 2: 備份** 其餘所有頁的完整區塊到 `logs/backup/`（gitignored），確認每個檔的區塊數與 Notion 相同。
-- [ ] **Step 3: 預覽** `DRY_RUN=true READING_LIST_PAGES=all python main.py`。預期：要重建的正好是 Step 1 沒填數字的那些書、0 本新建、0 本跳過。不符就停下來查。
+- [ ] **Step 1: 填數字。** 呼叫 `prepare_highlight_sync()` 建欄位；對「quote 文字與 Kobo 劃線**逐條一致**（含重複次數，不能只比數量）、沒有殘留項目符號」的新版面頁寫入 `已同步劃線數`。寫入前重新比對，不沿用舊盤點；預期 19 本。
+- [ ] **Step 2: 備份** 其餘 24 頁的完整區塊到 `logs/backup/`（gitignored），確認每個檔的區塊數與 Notion 相同。
+- [ ] **Step 3: 預覽** `DRY_RUN=true READING_LIST_PAGES=all python main.py`。預期：要重建的正好是 Step 1 沒填數字的 24 本、0 本新建、0 本跳過。不符就停下來查。
 - [ ] **Step 4: 正式執行** `READING_LIST_PAGES=all python main.py`，結束碼 0、43/43。
-- [ ] **Step 5: 直接讀 Notion 核對**：43 本 quote 數＝`已同步劃線數`＝Kobo；沒有殘留的舊項目符號；《主控力》的圖片、《多巴胺國度》的段落還在；《拐點》《開創心態》仍沒勾；其餘原本有勾的都還勾著。
+- [ ] **Step 5: 直接讀 Notion 核對**：43 本的 quote 與 Kobo 逐條一致，`已同步劃線數` 也相符；沒有殘留的舊項目符號；《主控力》的圖片、《多巴胺國度》的段落還在；《拐點》《開創心態》仍沒勾；其餘原本有勾的都還勾著。
 - [ ] **Step 6: 立刻再跑一次**，驗證原本會重複的情況：0 次重建、0 次附加。
 - [ ] **Step 7:** 取消《大威脅》《靈魂之書》《如何讓人聽你的》的 `Exported`，再跑一次，確認沒有被勾回、劃線也沒有重複。
 - [ ] **Step 8:** push，更新 PR #10 的說明與實跑結果，確認 CI 通過。
