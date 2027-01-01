@@ -35,6 +35,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   ——cover 依 Tags 挑色且已有 cover 不覆蓋，若順序反過來，沒 Tags 的卡先拿到
   預設米色 cover，之後 Tags 補上了也不會回頭補色（不寫覆蓋邏輯是刻意的，避免
   蓋掉使用者手動換過的圖）。
+- **Backfill Reading List covers**: `python tools/backfill_reading_list_covers.py --dry-run`
+  （預覽）／不帶 `--dry-run` 正式寫入；`--only "書名,書名"` 只處理部分書。為 Books DB 裡**沒有
+  cover** 的書頁（含手動建立的頁）補書封，**只寫 cover**，已有 cover 的頁一律不動，重跑冪等。
+  壞掉的 Kobo 圖床舊封面不歸它管，由 `READING_LIST_PAGES=all python main.py` 修。
 - **Card infographics**: `python tools/make_card_infographic.py --dry-run`（只列出會處理
   哪些卡）／不帶則產出。處理卡片盒裡**勾選「做圖」**的卡，每張產一個 HTML 到
   `infographics_out/<書名>/<卡片標題>.html`，再用 Figma `html.to.design` 外掛匯入成可編輯
@@ -123,10 +127,12 @@ src/
     │   ├── reading_list_page_blocks.py  — pure block builders: Reading List 書頁六段版面、段落定位
     │   ├── notion_views_client.py       — 唯一使用新版 API（2026-03-11）：建卡片 gallery
     │   ├── dry_run_reading_list_repository.py — 書頁補完的 DRY_RUN decorator
+    │   ├── cover_uploader.py            — CoverUploader：書封上傳到 Notion（File Upload API）
     │   ├── text_utils.py                — clean_html
     │   ├── rate_limiter.py              — thread-safe ~3 req/s limiter
     │   └── retry_policy.py              — 409/429/404 exponential backoff
-    ├── external/cover_fetcher.py        — CoverFinder：Kobo 圖床 → Google Books → Open Library，逐張驗證
+    ├── external/cover_fetcher.py        — CoverFinder：Kobo 圖床 → Google Books → Open Library
+    │                                      （ISBN → 書名搜尋），逐張驗證並交出圖片本身
     └── container.py                     — composition root (build_use_case)
 ```
 
@@ -248,8 +254,13 @@ to the generator, persists the batch via `CardStore`, then uploads through
   `Client.request()`；notion-client 2.2.1 的 `pages.create`／`pages.update` 會靜默丟掉不認得的參數。
 - **書封**：`CoverFinder` 依序試 Kobo 圖床（`content.ImageId` → `cdn.kobo.com/book-images/…`，
   2026-09-28 實測 35/35）→ Google Books（真 ISBN-13、書名比對；`GOOGLE_BOOKS_API_KEY` 選填）→
-  Open Library（`?default=false`），每張都下載驗證（200、image/*、>2 KB）。劃線頁的
-  `add_book_cover` 共用它，並會重驗舊的 Open Library 網址——那批 1×1 透明圖（20/26）因此被換掉。
+  Open Library（ISBN，`?default=false`；再來是書名搜尋，同名不同書時不猜），每張都下載驗證
+  （200、image/*、>2 KB）。劃線頁的 `add_book_cover` 共用它，並會重驗舊的 Open Library 網址——
+  那批 1×1 透明圖（20/26）因此被換掉。
+- **書封一律上傳到 Notion，不寫外部網址**：Notion 的伺服器會自己去抓外部圖片，而 Kobo 圖床會擋它，
+  結果顯示「Permission denied」（從本機下載卻正常，所以驗證都過）。`CoverUploader` 每本書每輪只上傳
+  一次，cover／icon／圖片 block 共用。既有的 Kobo 圖床網址視為壞圖並換掉，使用者自己設的圖不碰；
+  上傳失敗時空白頁整本跳過，下次同步重試。
 - **書籍種類**：卡片 Tags 多數決（每張卡對每種類一票、同票依對照表順序、第二名需達第一名一半），
   對照表為 `settings.DEFAULT_BOOK_TYPE_MAPPING`；種類庫與其 title 欄都從 Books DB schema 動態取得。
   **種類庫必須分享給 integration**：Notion API 不回傳「目標 DB 未分享給 integration」的 relation 欄；
@@ -474,7 +485,9 @@ Run legacy via `python -m legacy.uploadToNotion` (the module adjusts `sys.path` 
 
 - Logging: `src/infrastructure/container.setup_file_and_console_logging()` configures a rotating file handler (`logs/kobo_notion_sync.log`, 2MB × 3) plus console output.
 - Thread-safety: SQLite connections opened per call via context manager; Notion rate limiter uses a Lock.
-- Retry: 409 conflicts and 429 rate-limits get exponential backoff in `retry_with_backoff`. Other Notion errors bubble up.
+- Retry: 404/409/429 get exponential backoff in `retry_with_backoff` (429 also honours `Retry-After`). Other Notion errors bubble up.
+  判斷一律看 `e.status`，**不可在訊息裡找數字**：Notion 的訊息不含狀態碼，2027-01-01 前因此從未真的重試過限流。
+- 限速器只管單一 process：**不要同時跑兩支會讀寫 Notion 的工具**，合計會超過約 3 req/s 而被限流。
 - Failure isolation: per-book failures are caught in the use case and recorded in `SyncResult.errors`; sync continues.
 
 ### Known Cleanup Debt
@@ -498,6 +511,10 @@ Run legacy via `python -m legacy.uploadToNotion` (the module adjusts `sys.path` 
   （原文書名 `Subtitle`、書系 `Series`、Kobo 讀完時間、劃線 `DateCreated` 時間戳、Wishlist…）。
   更正：`Reviews` 表是**其他讀者**的商店書評，不是使用者自己的書評。使用者的 121 筆手寫
   `markup` 目前被 `_BOOKMARK_FILTER` 當空白排除，圖檔在裝置 `.kobo/markups/`（未驗證）。
+- **舊書庫會蓋掉較新的閱讀進度（2027-01-01 發現，既有問題）**：`update_book_metadata` 每次同步都無條件
+  寫回 `PercentageRead`／`LastReadDate`，不比新舊。多台電腦各有一份 `KoboReader.sqlite` 時，在書庫較舊的
+  那台跑 `main.py` 會把已讀完的書改回 0%。**正式執行前先換成最新的 `KoboReader.sqlite`**。
+  修法候選：Notion 的 `LastReadDate` 比本地新時跳過該本的進度欄位。
 - **劃線頁重複上傳的競態（2026-10-01 真跑發現，既有問題）**：`check_book_exists` 靠
   `databases.query`，其索引對 `Exported` checkbox 可延遲約 2 分鐘；新書匯出後 2 分鐘內再跑同步，
   同一本書的劃線會被再上傳一次（實測《如何改變一個人》，已用 `RESYNC_HIGHLIGHTS` 修復）。
